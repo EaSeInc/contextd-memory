@@ -158,13 +158,10 @@ public health or safety body, or a government institution, solely for its
 non-commercial public functions; if such a body uses the Software in a
 commercial activity or in competition with commercial services, that use is
 Commercial Use;
-  4.5  internal evaluation for up to thirty (30) consecutive days, including
-running it in a test environment, for the sole purpose of deciding whether to
-request a commercial license from the Author;
-  4.6  security review, audit and academic peer review;
-  4.7  a private deployment for Yourself, Your household, or a single
+  4.5  security review, audit and academic peer review;
+  4.6  a private deployment for Yourself, Your household, or a single
 individual, without access by any other person or entity;
-  4.8  creating and submitting Contributions to the Author.
+  4.7  creating and submitting Contributions to the Author.
 
 5. PROHIBITION OF COMMERCIAL USE
 
@@ -358,26 +355,20 @@ require different terms for a Contribution You submit.
 expressly permitted by this License is void and automatically terminates Your
 rights under it, including the patent license granted in Section 10.1.
 
-  12.2 If You stop every violation, Your rights are reinstated
-provisionally, unless and until the Author explicitly and finally terminates
-them; and permanently, if the Author does not notify You of the violation by
-reasonable means within sixty (60) days after You stopped.
+  12.2 Rights terminated under Section 12.1 may be reinstated only by an
+explicit written permission of the Author, granted individually and naming
+You. Neither silence, nor inaction, nor the passage of any period of time
+reinstates them; Section 2.3 applies.
 
-  12.3 Your rights are also reinstated permanently if the Author notifies
-You of the violation, this is the first notice of violation of this License
-You have received from the Author, and You cure the violation and take
-practical steps to correct its consequences within thirty (30) days after
-receiving the notice.
-
-  12.4 Termination of Your rights does not terminate the rights of parties
+  12.3 Termination of Your rights does not terminate the rights of parties
 who received the Software or a Modified Version from You in compliance with
 this License.
 
-  12.5 If Your rights were terminated and not reinstated, You are not
+  12.4 If Your rights were terminated and not reinstated, You are not
 entitled to a new license for the same material under Section 3, and the
 Author may refuse to grant You one.
 
-  12.6 All provisions that by their nature must survive termination survive,
+  12.5 All provisions that by their nature must survive termination survive,
 including Sections 1, 5, 6, 7, 13, 14, 15, 16 and 18.
 
 13. DISCLAIMER OF WARRANTY
@@ -720,13 +711,10 @@ Definition, и её нельзя так называть. Это лицензи�
 функций; если такой орган использует Программу в коммерческой деятельности
 или в конкуренции с коммерческими сервисами, такое использование является
 Коммерческим использованием;
-  4.5  внутренняя оценка в течение не более тридцати (30) календарных дней
-подряд, включая запуск в тестовой среде, единственно для решения вопроса о
-запросе коммерческой лицензии у Автора;
-  4.6  проверка безопасности, аудит и научное рецензирование;
-  4.7  частное развёртывание для себя, своей семьи или одного лица без
+  4.5  проверка безопасности, аудит и научное рецензирование;
+  4.6  частное развёртывание для себя, своей семьи или одного лица без
 доступа со стороны любых других лиц или организаций;
-  4.8  создание и направление Вкладов Автору.
+  4.7  создание и направление Вкладов Автору.
 
 5. ЗАПРЕТ КОММЕРЧЕСКОГО ИСПОЛЬЗОВАНИЯ
 
@@ -928,25 +916,19 @@ Definition, и её нельзя так называть. Это лицензи�
 разрешено настоящей Лицензией, ничтожна и автоматически прекращает Ваши
 права по ней, включая патентную лицензию по п. 10.1.
 
-  12.2 Если Вы прекратили все нарушения, Ваши права восстанавливаются
-временно — до тех пор, пока Автор прямо и окончательно их не прекратит, — и
-окончательно, если Автор не уведомит Вас о нарушении разумным способом в
-течение шестидесяти (60) дней после прекращения нарушения.
+  12.2 Права, прекращённые по п. 12.1, могут быть восстановлены только явным
+письменным разрешением Автора, данным индивидуально и с указанием Вас. Ни
+молчание, ни бездействие, ни истечение какого-либо срока их не восстанавливают;
+применяется п. 2.3.
 
-  12.3 Ваши права также восстанавливаются окончательно, если Автор уведомит
-Вас о нарушении, это первое полученное Вами от Автора уведомление о нарушении
-настоящей Лицензии, и Вы устраните нарушение и примете практические меры к
-устранению его последствий в течение тридцати (30) дней после получения
-уведомления.
-
-  12.4 Прекращение Ваших прав не прекращает прав лиц, получивших Программу
+  12.3 Прекращение Ваших прав не прекращает прав лиц, получивших Программу
 или Модифицированную версию от Вас с соблюдением настоящей Лицензии.
 
-  12.5 Если Ваши права были прекращены и не восстановлены, Вы не вправе
+  12.4 Если Ваши права были прекращены и не восстановлены, Вы не вправе
 получить новую лицензию на тот же материал по разделу 3, и Автор вправе
 отказать Вам в ней.
 
-  12.6 Все положения, которые по своей природе должны действовать после
+  12.5 Все положения, которые по своей природе должны действовать после
 прекращения, сохраняют силу, включая разделы 1, 5, 6, 7, 13, 14, 15, 16 и 18.
 
 13. ОТКАЗ ОТ ГАРАНТИЙ
