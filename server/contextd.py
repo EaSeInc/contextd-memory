@@ -6,7 +6,9 @@ when it is reachable, otherwise sqlite-vec is used as a fallback.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
 import math
 import os
 import re
@@ -29,7 +31,13 @@ DEFAULT_BUDGET = int(os.environ.get("CONTEXTD_BUDGET", "800"))
 QDRANT_URL = os.environ.get("CONTEXTD_QDRANT_URL", "").strip().rstrip("/")
 QCOLL = os.environ.get("CONTEXTD_QDRANT_COLLECTION", "contextd")
 
+# Следы хода (поток мыслей, вывод инструментов) — не факты: длинные простыни
+# вытесняют из /recall настоящие записи, поэтому в обычную выдачу они не идут.
+TRACE_KINDS = {"reasoning", "tool", "trace"}
+TRACES_IN_RECALL = os.environ.get("CONTEXTD_TRACES_IN_RECALL", "0") == "1"
+
 _lock = threading.Lock()
+_wake = None
 _vec_ready = False
 _q_ready = False
 
@@ -45,7 +53,10 @@ CREATE TABLE IF NOT EXISTS facts(
   priority INTEGER NOT NULL DEFAULT 50,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  hits INTEGER NOT NULL DEFAULT 0
+  hits INTEGER NOT NULL DEFAULT 0,
+  valid_from TEXT NOT NULL DEFAULT '',
+  invalid_at TEXT,
+  superseded_by INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_facts ON facts(topic, kind, text);
 CREATE INDEX IF NOT EXISTS ix_facts_topic ON facts(topic);
@@ -66,10 +77,28 @@ END;
 CREATE TRIGGER IF NOT EXISTS facts_ad AFTER DELETE ON facts BEGIN
   INSERT INTO facts_fts(facts_fts, rowid, text, topic, tags) VALUES ('delete', old.id, old.text, old.topic, old.tags);
 END;
-CREATE TRIGGER IF NOT EXISTS facts_au AFTER UPDATE ON facts BEGIN
+CREATE TRIGGER IF NOT EXISTS facts_au AFTER UPDATE OF text, topic, tags ON facts BEGIN
   INSERT INTO facts_fts(facts_fts, rowid, text, topic, tags) VALUES ('delete', old.id, old.text, old.topic, old.tags);
   INSERT INTO facts_fts(rowid, text, topic, tags) VALUES (new.id, new.text, new.topic, new.tags);
 END;
+CREATE TABLE IF NOT EXISTS ingest_queue(
+  id INTEGER PRIMARY KEY,
+  payload TEXT NOT NULL,
+  prio INTEGER NOT NULL DEFAULT 50,
+  state TEXT NOT NULL DEFAULT 'new',
+  tries INTEGER NOT NULL DEFAULT 0,
+  err TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_iq_state ON ingest_queue(state, prio DESC, id);
+CREATE TABLE IF NOT EXISTS fact_hash(
+  sha TEXT PRIMARY KEY,
+  fact_id INTEGER NOT NULL,
+  kind TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
 """
 
 
@@ -118,6 +147,10 @@ PRIORITY_BY_KIND = {
     "fact": 60,
     "skill": 40,
     "chat": 30,
+    "code": 55,
+    "reasoning": 20,
+    "tool": 15,
+    "trace": 15,
 }
 PRIORITY_DEFAULT = 50
 PRIORITY_MIN, PRIORITY_MAX = 1, 100
@@ -126,6 +159,12 @@ PRIORITY_MIN, PRIORITY_MAX = 1, 100
 # У skill и chat «похожий текст» чаще означает нарезку одного файла на чанки
 # или перекрытие окон индексатора: склеивать их — терять содержимое.
 NEAR_DUP_KINDS = {"fact", "decision", "constraint", "settings"}
+# Гасить старую запись можно только там, где новая версия её правда отменяет.
+# Для kind=fact «похожий текст в той же теме» ≠ «устарело»: два разных
+# устройства с почти одинаковым описанием (БП 450 Вт и БП 1200 Вт) дают
+# jaccard 0.9+, и гашение съело бы верный факт. Замер 2026-11-26: все 20 пар
+# с cos≥0.90 — отчёты net-watchdog с разными числами, то есть живые состояния.
+SUPERSEDE_KINDS = {"decision", "constraint", "settings"}
 
 _TOOL_RX = re.compile(r"\[ran tool:[^\]]*\]")
 _ROLE_RX = re.compile(r"^\s*(?:[UuАаA]:|>|<)\s*")
@@ -234,6 +273,32 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.commit()
         print("contextd: миграция — добавлен priority", flush=True)
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_priority ON facts(priority DESC)")
+    # Окна валидности: факт не удаляется и не перезаписывается, а гаснет —
+    # invalid_at ставится тому, кого вытеснило новое утверждение. Старое
+    # остаётся в базе и доступно через /recall?as_of=.
+    if "valid_from" not in cols:
+        con.execute("ALTER TABLE facts ADD COLUMN valid_from TEXT NOT NULL DEFAULT ''")
+        con.execute("ALTER TABLE facts ADD COLUMN invalid_at TEXT")
+        con.execute("ALTER TABLE facts ADD COLUMN superseded_by INTEGER")
+        con.execute("UPDATE facts SET valid_from=created_at WHERE valid_from=''")
+        con.execute("CREATE INDEX IF NOT EXISTS ix_facts_valid ON facts(invalid_at)")
+        con.commit()
+        print("contextd: миграция — окна валидности (valid_from/invalid_at)", flush=True)
+    con.execute("UPDATE facts SET valid_from=created_at WHERE valid_from='' OR valid_from IS NULL")
+    # Старый триггер висел на любом UPDATE: каждый инкремент hits и каждая
+    # правка priority переписывали запись в FTS целиком. Теперь только по
+    # тем колонкам, которые там действительно лежат.
+    con.execute("DROP TRIGGER IF EXISTS facts_au")
+    con.execute(
+        "CREATE TRIGGER facts_au AFTER UPDATE OF text, topic, tags ON facts BEGIN "
+        "INSERT INTO facts_fts(facts_fts, rowid, text, topic, tags) "
+        "VALUES ('delete', old.id, old.text, old.topic, old.tags); "
+        "INSERT INTO facts_fts(rowid, text, topic, tags) "
+        "VALUES (new.id, new.text, new.topic, new.tags); END"
+    )
+    con.commit()
+    # Задачи, висевшие в работе на момент рестарта, никто не доработает — вернуть в очередь.
+    con.execute("UPDATE ingest_queue SET state='new' WHERE state='running'")
     con.commit()
     missing = con.execute(
         "SELECT count(*) FROM facts f LEFT JOIN fact_keys k ON k.fact_id=f.id "
@@ -321,6 +386,29 @@ async def _embed(text: str):
         return r.json()["data"][0]["embedding"]
 
 
+EMBED_MANY = int(os.environ.get("CONTEXTD_EMBED_MANY", "16"))
+
+
+async def _embed_many(texts: list[str]) -> list:
+    """Пачка текстов одним запросом. bge-m3 считает каждый текст независимо,
+    вектор побитово тот же, что у _embed (проверено: cos=1.00000), но без
+    TCP/JSON на каждый чанк: 0,374 -> 0,300 с на текст при пачке 16."""
+    out: list = [None] * len(texts)
+    if not EMBED_URL or not texts:
+        return out
+    for start in range(0, len(texts), EMBED_MANY):
+        part = texts[start:start + EMBED_MANY]
+        async with httpx.AsyncClient(timeout=180) as client:
+            r = await client.post(EMBED_URL, json={"model": EMBED_MODEL, "input": part})
+            r.raise_for_status()
+            data = r.json().get("data") or []
+        for pos, row in enumerate(data):
+            idx = int(row.get("index", pos))
+            if 0 <= idx < len(part):
+                out[start + idx] = row.get("embedding")
+    return out
+
+
 def _payload(fact: dict) -> dict:
     return {
         "text": fact.get("text", ""),
@@ -355,13 +443,43 @@ async def _rerank_scores(q: str, docs: list[str]) -> list[float] | None:
         return None
 
 
-def _q_upsert(fid: int, vec: list[float], payload: dict) -> None:
+Q_BUF: list = []
+Q_DEFER = False
+
+
+def _q_put(points: list) -> None:
+    with httpx.Client(timeout=30) as c:
+        c.put(
+            f"{QDRANT_URL}/collections/{QCOLL}/points?wait=true",
+            json={"points": points},
+        ).raise_for_status()
+
+
+def _q_flush() -> None:
+    """Слить накопленные точки одним PUT. Если пачка не прошла — по одной,
+    чтобы ни один вектор не потерялся молча."""
+    global Q_BUF
+    if not Q_BUF:
+        return
+    points, Q_BUF = Q_BUF, []
     try:
-        with httpx.Client(timeout=10) as c:
-            c.put(
-                f"{QDRANT_URL}/collections/{QCOLL}/points?wait=true",
-                json={"points": [{"id": int(fid), "vector": vec, "payload": payload}]},
-            ).raise_for_status()
+        _q_put(points)
+    except Exception as exc:
+        print(f"contextd: qdrant batch failed ({exc}), по одной", flush=True)
+        for pt in points:
+            try:
+                _q_put([pt])
+            except Exception as exc2:
+                print(f"contextd: qdrant upsert failed ({exc2})", flush=True)
+
+
+def _q_upsert(fid: int, vec: list[float], payload: dict) -> None:
+    pt = {"id": int(fid), "vector": vec, "payload": payload}
+    if Q_DEFER:
+        Q_BUF.append(pt)
+        return
+    try:
+        _q_put([pt])
     except Exception as exc:
         print(f"contextd: qdrant upsert failed ({exc})", flush=True)
 
@@ -435,6 +553,7 @@ class RememberIn(BaseModel):
     source: str = "manual"
     pinned: bool = False
     priority: int | None = None
+    embed: bool = True  # False — только FTS, без вектора (следы хода)
 
 
 class BulkIn(BaseModel):
@@ -444,13 +563,20 @@ class BulkIn(BaseModel):
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
-    yield
+    global _wake
+    _wake = asyncio.Event()
+    task = asyncio.create_task(_queue_worker())
+    try:
+        yield
+    finally:
+        task.cancel()
 
 
 app = FastAPI(title="contextd", version="0.2.0", lifespan=lifespan)
 
 
-async def _remember_one(item: RememberIn) -> dict:
+async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
+                        embed: bool = True, pre_vec: list | None = None) -> dict:
     text = " ".join(item.text.split())
     if not text:
         raise HTTPException(status_code=400, detail="empty text")
@@ -461,9 +587,12 @@ async def _remember_one(item: RememberIn) -> dict:
     if item.priority is not None:
         prio = max(PRIORITY_MIN, min(PRIORITY_MAX, int(item.priority)))
 
-    why = _garbage(text, kind)
-    if why:
-        return {"id": None, "action": "skipped", "reason": why}
+    # strict=False — для следов хода: обрывок мысли и короткий вывод тула
+    # для них норма, а не брак.
+    if strict:
+        why = _garbage(text, kind)
+        if why:
+            return {"id": None, "action": "skipped", "reason": why}
 
     ts = _now()
     nk = _nkey(text)
@@ -472,6 +601,12 @@ async def _remember_one(item: RememberIn) -> dict:
     action = "inserted"
     stored_text = text
     try:
+        # 0. точный повтор по содержимому (sha256): один и тот же файл, команда,
+        # кусок рассуждения может прийти из разных сессий.
+        if sha:
+            hit = con.execute("SELECT fact_id FROM fact_hash WHERE sha=?", (sha,)).fetchone()
+            if hit:
+                return {"id": hit["fact_id"], "action": "sha-duplicate"}
         with _lock:
             # 1. тот же факт в другой обёртке («U:», «>», пробелы, [ran tool: …])
             hit = con.execute("SELECT fact_id FROM fact_keys WHERE nkey=?", (nk,)).fetchone()
@@ -484,34 +619,56 @@ async def _remember_one(item: RememberIn) -> dict:
                     (ts, tags, 1 if item.pinned else 0, prio, fid),
                 )
                 con.commit()
+                if sha:
+                    con.execute(
+                        "INSERT OR IGNORE INTO fact_hash(sha,fact_id,kind,created_at) VALUES(?,?,?,?)",
+                        (sha, fid, kind, ts),
+                    )
+                    con.commit()
                 return {"id": fid, "action": "duplicate"}
 
-            # 2. почти-дубль: тот же смысл другими словами
+            # 2. почти-дубль. Разбор до записи, потому что от смысла зависит,
+            #    слить это в старую строку или погасить её. «Тот же факт другими
+            #    словами» (один текст — надмножество другого) сливаем. Другое
+            #    утверждение в той же теме (изменилось число, адрес, вывод) —
+            #    не дубль, а новая версия: старую гасим, новую пишем отдельно.
             old = _near_dup(con, text, kind) if kind in NEAR_DUP_KINDS else None
+            supersede: int | None = None
             if old is not None:
                 old_id, old_text, old_tags = old["id"], old["text"], old["tags"]
-                merged_tags = " ".join(dict.fromkeys((old_tags + " " + tags).split()))
-                keep = old_text
-                if len(text) > len(old_text) and _nkey(old_text) in _nkey(text):
-                    keep = text  # новый текст — расширение старого
-                elif len(old_text) > len(text) and nk in _nkey(old_text):
-                    keep = old_text
-                con.execute(
-                    "UPDATE facts SET text=?, tags=?, updated_at=?, "
-                    "pinned=max(pinned,?), priority=max(priority,?) WHERE id=?",
-                    (keep, merged_tags, ts, 1 if item.pinned else 0, prio, old_id),
-                )
-                con.execute(
-                    "INSERT OR REPLACE INTO fact_keys(fact_id,nkey,kind) VALUES(?,?,?)",
-                    (old_id, _nkey(keep), kind),
-                )
-                con.commit()
-                fid, action, stored_text = old_id, "merged", keep
+                # «Тот же факт, дописанный хвостом»: основы слов короткого
+                # текста целиком входят в длинный. Сравниваем МНОЖЕСТВА основ,
+                # а не sha-ключи: _nkey — хеш, подстрокой он не проверяется.
+                a_st, b_st = _stems(old_text), _stems(text)
+                small, big = (a_st, b_st) if len(a_st) <= len(b_st) else (b_st, a_st)
+                # Числа _stems теряет (KCAS-1200M и KCAS-450M дают одну основу),
+                # поэтому сверяем их отдельно: «6 записей» и «16 записей» — это
+                # разные утверждения, а не дописанный хвост. Иначе новая версия
+                # молча склеится со старой и её содержимое пропадёт.
+                n_old = sorted(re.findall(r"\d+", old_text or ""))
+                n_new = sorted(re.findall(r"\d+", text))
+                if small and small <= big and n_old == n_new:
+                    merged_tags = " ".join(dict.fromkeys((old_tags + " " + tags).split()))
+                    keep = text if len(text) > len(old_text) else old_text
+                    con.execute(
+                        "UPDATE facts SET text=?, tags=?, updated_at=?, "
+                        "pinned=max(pinned,?), priority=max(priority,?) WHERE id=?",
+                        (keep, merged_tags, ts, 1 if item.pinned else 0, prio, old_id),
+                    )
+                    con.execute(
+                        "INSERT OR REPLACE INTO fact_keys(fact_id,nkey,kind) VALUES(?,?,?)",
+                        (old_id, _nkey(keep), kind),
+                    )
+                    con.commit()
+                    fid, action, stored_text = old_id, "merged", keep
+                elif (old["topic"] or "") == topic and kind in SUPERSEDE_KINDS:
+                    supersede = old_id
 
             if fid is None:
                 cur = con.execute(
-                    "INSERT INTO facts(topic,kind,text,tags,source,pinned,priority,created_at,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?) "
+                    "INSERT INTO facts(topic,kind,text,tags,source,pinned,priority,"
+                    "created_at,updated_at,valid_from) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(topic,kind,text) DO UPDATE SET "
                     "tags=excluded.tags, source=excluded.source, "
                     "pinned=max(facts.pinned, excluded.pinned), "
@@ -519,7 +676,7 @@ async def _remember_one(item: RememberIn) -> dict:
                     "updated_at=excluded.updated_at "
                     "RETURNING id, (created_at = ?) AS created",
                     (topic, kind, text, tags, item.source, 1 if item.pinned else 0,
-                     prio, ts, ts, ts),
+                     prio, ts, ts, ts, ts),
                 )
                 row = cur.fetchone()
                 fid = row["id"]
@@ -529,17 +686,32 @@ async def _remember_one(item: RememberIn) -> dict:
                     (fid, nk, kind),
                 )
                 con.commit()
+                if supersede is not None:
+                    con.execute(
+                        "UPDATE facts SET invalid_at=?, superseded_by=? "
+                        "WHERE id=? AND invalid_at IS NULL",
+                        (ts, fid, supersede),
+                    )
+                    con.commit()
+                    action = "superseded"
+        if sha and fid:
+            con.execute(
+                "INSERT OR IGNORE INTO fact_hash(sha,fact_id,kind,created_at) VALUES(?,?,?,?)",
+                (sha, fid, kind, ts),
+            )
+            con.commit()
     finally:
         con.close()
 
-    vec = await _embed(stored_text)
-    if vec is not None:
-        _store_vector(
-            fid,
-            vec,
-            {"text": stored_text, "topic": topic, "kind": kind, "tags": tags,
-             "pinned": bool(item.pinned)},
-        )
+    if embed:
+        vec = pre_vec if (pre_vec is not None and stored_text == text) else await _embed(stored_text)
+        if vec is not None:
+            _store_vector(
+                fid,
+                vec,
+                {"text": stored_text, "topic": topic, "kind": kind, "tags": tags,
+                 "pinned": bool(item.pinned)},
+            )
     return {"id": fid, "action": action, "priority": prio}
 
 
@@ -552,9 +724,9 @@ def _near_dup(con: sqlite3.Connection, text: str, kind: str,
     query = " OR ".join(f'"{s}"*' for s in sorted(stems)[:12])
     try:
         rows = con.execute(
-            "SELECT f.id, f.text, f.tags FROM facts_fts "
+            "SELECT f.id, f.text, f.tags, f.topic FROM facts_fts "
             "JOIN facts f ON f.id = facts_fts.rowid "
-            "WHERE facts_fts MATCH ? AND f.kind = ? AND f.text <> ? "
+            "WHERE facts_fts MATCH ? AND f.kind = ? AND f.text <> ? AND f.invalid_at IS NULL "
             "ORDER BY rank LIMIT 8",
             (query, kind, text),
         ).fetchall()
@@ -610,6 +782,176 @@ async def remember_bulk(body: BulkIn):
     return {"ok": True, "count": len(out), "items": out}
 
 
+# --- приём в очередь (/ingest) --------------------------------------------------
+# Хук агента не должен ждать эмбеддинг: /ingest только пишет пачку в очередь и
+# отвечает за миллисекунды, а тяжёлое (эмбеддинг, поиск дублей) тянет воркер
+# внутри того же процесса. Очередь переживает рестарт: незавершённые задачи
+# возвращаются в 'new' в _migrate(), порядок — по prio (важное раньше).
+
+PAYLOAD_KEYS = ("text", "topic", "kind", "tags", "source", "pinned", "priority",
+                "embed")
+
+
+class IngestItem(BaseModel):
+    text: str = Field(min_length=1)
+    topic: str = "general"
+    kind: str = "chat"
+    tags: str = ""
+    source: str = "chat-index"
+    sha: str = ""
+    priority: int | None = None
+    embed: bool = True
+
+
+class IngestIn(BaseModel):
+    items: list[IngestItem]
+
+
+Q_BATCH = int(os.environ.get("CONTEXTD_Q_BATCH", "16"))
+
+
+def _claim(n: int) -> list:
+    con = _conn()
+    try:
+        with _lock:
+            rows = con.execute(
+                "SELECT id, payload FROM ingest_queue WHERE state='new' "
+                "ORDER BY prio DESC, id LIMIT ?", (n,)
+            ).fetchall()
+            if not rows:
+                return []
+            con.executemany(
+                "UPDATE ingest_queue SET state='running', started_at=?, tries=tries+1 WHERE id=?",
+                [(_now(), r["id"]) for r in rows],
+            )
+            con.commit()
+        return [(r["id"], json.loads(r["payload"])) for r in rows]
+    finally:
+        con.close()
+
+
+def _tries(qid: int) -> int:
+    con = _conn()
+    try:
+        row = con.execute("SELECT tries FROM ingest_queue WHERE id=?", (qid,)).fetchone()
+        return int(row["tries"]) if row else 0
+    finally:
+        con.close()
+
+
+def _queue_mark(qid: int, state: str, err: str = "") -> None:
+    con = _conn()
+    try:
+        with _lock:
+            con.execute("UPDATE ingest_queue SET state=?, err=?, finished_at=? WHERE id=?",
+                        (state, err, _now(), qid))
+            con.commit()
+    except Exception as exc:
+        print(f"contextd: queue mark failed ({exc})", flush=True)
+    finally:
+        con.close()
+
+
+async def _queue_worker() -> None:
+    global Q_DEFER
+    print("contextd: ingest worker up", flush=True)
+    while True:
+        try:
+            batch = _claim(Q_BATCH)
+        except Exception as exc:
+            print(f"contextd: queue claim failed ({exc})", flush=True)
+            await asyncio.sleep(2)
+            continue
+        if not batch:
+            try:
+                await asyncio.wait_for(_wake.wait(), timeout=2.0)
+            except Exception:
+                pass
+            _wake.clear()
+            continue
+        texts = [" ".join(item.get("text", "").split())
+                 if item.get("embed", True) else "" for _, item in batch]
+        vecs: list = [None] * len(batch)
+        need = [i for i, t in enumerate(texts) if t]
+        if need:
+            try:
+                got = await _embed_many([texts[i] for i in need])
+                for pos, i in enumerate(need):
+                    vecs[i] = got[pos]
+            except Exception as exc:
+                print(f"contextd: batch embed failed ({exc}), по одной", flush=True)
+        Q_DEFER = True
+        try:
+            for pos, (qid, item) in enumerate(batch):
+                try:
+                    args = {k: item[k] for k in PAYLOAD_KEYS if k in item}
+                    await _remember_one(
+                        RememberIn(**args),
+                        strict=item.get("kind") not in TRACE_KINDS and item.get("kind") != "chat",
+                        sha=item.get("sha") or "",
+                        embed=bool(item.get("embed", True)),
+                        pre_vec=vecs[pos],
+                    )
+                    _queue_mark(qid, "done")
+                except Exception as exc:
+                    print(f"contextd: ingest failed ({exc})", flush=True)
+                    _queue_mark(qid, "error" if _tries(qid) >= 3 else "new",
+                                f"{type(exc).__name__}: {exc}"[:400])
+        finally:
+            Q_DEFER = False
+            _q_flush()
+
+
+@app.post("/ingest", dependencies=[Depends(require_token)])
+async def ingest(body: IngestIn):
+    """Принять пачку и поставить в очередь. Тело — только запись в SQLite."""
+    ts = _now()
+    rows = []
+    for it in body.items:
+        text = " ".join(it.text.split())
+        if not text:
+            continue
+        prio = it.priority if it.priority is not None else _priority_for(it.kind, False)
+        prio = max(PRIORITY_MIN, min(PRIORITY_MAX, int(prio)))
+        rows.append((json.dumps(
+            {"text": text, "topic": it.topic, "kind": it.kind, "tags": it.tags,
+             "source": it.source, "sha": it.sha, "priority": prio,
+             "embed": bool(it.embed)},
+            ensure_ascii=False), prio, ts))
+    con = _conn()
+    try:
+        with _lock:
+            con.executemany("INSERT INTO ingest_queue(payload,prio,created_at) VALUES(?,?,?)", rows)
+            con.commit()
+            depth = con.execute(
+                "SELECT COUNT(*) c FROM ingest_queue WHERE state IN ('new','running')"
+            ).fetchone()["c"]
+    finally:
+        con.close()
+    _wake.set()
+    return {"ok": True, "queued": len(rows), "depth": depth}
+
+
+@app.get("/ingest/stats", dependencies=[Depends(require_token)])
+async def ingest_stats():
+    con = _conn()
+    try:
+        queue = {r["state"]: r["c"] for r in con.execute(
+            "SELECT state, COUNT(*) c FROM ingest_queue GROUP BY state")}
+        depth = con.execute(
+            "SELECT COUNT(*) c FROM ingest_queue WHERE state IN ('new','running')"
+        ).fetchone()["c"]
+        kinds = {r["kind"]: r["c"] for r in con.execute(
+            "SELECT kind, COUNT(*) c FROM facts GROUP BY kind ORDER BY c DESC")}
+        bad = con.execute(
+            "SELECT id, err FROM ingest_queue WHERE state='error' ORDER BY id DESC LIMIT 5"
+        ).fetchall()
+    finally:
+        con.close()
+    return {"ok": True, "queue": queue, "depth": depth, "facts_by_kind": kinds,
+            "last_errors": [dict(r) for r in bad]}
+
+
 @app.post("/reindex", dependencies=[Depends(require_token)])
 async def reindex(limit: int = Query(100000, ge=1, le=1000000)):
     con = _conn()
@@ -629,6 +971,19 @@ async def reindex(limit: int = Query(100000, ge=1, le=1000000)):
     return {"ok": True, "indexed": done, "total": len(rows), "backend": "qdrant" if _q_ready else "sqlite-vec"}
 
 
+def _valid_now(fact, as_of: str = "", include_superseded: bool = False) -> bool:
+    """Действует ли факт: сейчас, на дату as_of, или вообще когда-либо."""
+    if include_superseded:
+        return True
+    vf = fact["valid_from"] or ""
+    inv = fact["invalid_at"]
+    if not as_of:
+        return not inv
+    if vf and vf > as_of:
+        return False
+    return (not inv) or inv > as_of
+
+
 async def _recall_run(
     q: str = "",
     limit: int = 8,
@@ -643,6 +998,10 @@ async def _recall_run(
     rerank: bool = False,
     rerank_n: int = 12,
     chat_w: float = CHAT_W,
+    traces: bool = False,
+    as_of: str = "",
+    include_superseded: bool = False,
+    track_hits: bool = True,
 ) -> dict:
     """Гибридный поиск: FTS (OR по словам) + вектор, RRF с весом priority.
 
@@ -665,6 +1024,24 @@ async def _recall_run(
     """
 
     merged: dict[int, list] = {}
+    show_traces = bool(traces or TRACES_IN_RECALL)
+    skip_f = "" if show_traces else " AND f.kind NOT IN ('reasoning','tool','trace')"
+    skip_b = "" if show_traces else " AND kind NOT IN ('reasoning','tool','trace')"
+    # Окна валидности. По умолчанию видно только действующее: погашенный факт
+    # (Q_BATCH=6, старый адрес, обратное решение) в выдачу не идёт, но и не
+    # теряется — as_of показывает состояние на дату, include_superseded всю историю.
+    as_of = (as_of or "").strip()
+    vpar_f: tuple = ()
+    vpar_b: tuple = ()
+    if include_superseded:
+        valid_f = valid_b = ""
+    elif as_of:
+        valid_f = " AND f.valid_from <= ? AND (f.invalid_at IS NULL OR f.invalid_at > ?)"
+        valid_b = " AND valid_from <= ? AND (invalid_at IS NULL OR invalid_at > ?)"
+        vpar_f = vpar_b = (as_of, as_of)
+    else:
+        valid_f = " AND f.invalid_at IS NULL"
+        valid_b = " AND invalid_at IS NULL"
     con = _conn()
     try:
         match = _fts_match(q)
@@ -672,13 +1049,14 @@ async def _recall_run(
             cur = con.execute(
                 "SELECT f.*, bm25(facts_fts) AS score FROM facts_fts "
                 "JOIN facts f ON f.id=facts_fts.rowid "
-                "WHERE facts_fts MATCH ? ORDER BY score LIMIT ?",
-                (match, limit * 3),
+                "WHERE facts_fts MATCH ?" + skip_f + valid_f + " ORDER BY score LIMIT ?",
+                (match, *vpar_f, limit * 3),
             )
         else:
             cur = con.execute(
-                "SELECT * FROM facts ORDER BY pinned DESC, updated_at DESC LIMIT ?",
-                (limit * 3,),
+                "SELECT * FROM facts WHERE 1=1" + skip_b + valid_b +
+                " ORDER BY pinned DESC, updated_at DESC LIMIT ?",
+                (*vpar_b, limit * 3),
             )
         for rank, r in enumerate(cur):
             merged[r["id"]] = [dict(r), fts_w / (60 + rank)]
@@ -709,7 +1087,8 @@ async def _recall_run(
                     con = _conn()
                     try:
                         fr = con.execute("SELECT * FROM facts WHERE id=?", (fid,)).fetchone()
-                        if fr:
+                        if fr and (show_traces or fr["kind"] not in TRACE_KINDS) \
+                                and _valid_now(fr, as_of, include_superseded):
                             merged[fid] = [dict(fr), vec_w / (60 + rank)]
                     finally:
                         con.close()
@@ -784,6 +1163,19 @@ async def _recall_run(
                 continue
             _try_add(fact, rrf, False)
 
+    if track_hits and items:
+        # hits — единственный сигнал «этот факт реально пригодился». Без него
+        # не отличить рабочую память от мёртвого груза, и любой будущий
+        # heat/decay/dead-weight будет пальцем в небо.
+        try:
+            hcon = _conn()
+            hcon.executemany("UPDATE facts SET hits=hits+1 WHERE id=?",
+                             [(i["id"],) for i in items])
+            hcon.commit()
+            hcon.close()
+        except sqlite3.Error as exc:
+            print(f"contextd: hits не обновились ({exc})", flush=True)
+
     return {
         "query": q,
         "context": "\n".join(lines),
@@ -793,6 +1185,7 @@ async def _recall_run(
         "dropped": {"dup": dropped_dup, "topic": dropped_topic,
                     "cands": len(ordered)},
         "vectors": bool(EMBED_URL and (_q_ready or _vec_ready)),
+        "as_of": as_of or "",
     }
 
 
@@ -811,11 +1204,16 @@ async def recall(
     rerank: bool = Query(False),
     rerank_n: int = Query(12, ge=2, le=40),
     chat_w: float = Query(1.0, ge=0.0, le=1.0),
+    traces: bool = Query(False),
+    as_of: str = Query("", max_length=40),
+    include_superseded: bool = Query(False),
 ):
     return await _recall_run(q=q, limit=limit, budget=budget, max_chars=max_chars,
                              per_topic=per_topic, dedup=dedup, fts_w=fts_w, vec_w=vec_w,
                              recency_w=recency_w, recency_days=recency_days,
-                             rerank=rerank, rerank_n=rerank_n, chat_w=chat_w)
+                             rerank=rerank, rerank_n=rerank_n, chat_w=chat_w,
+                             traces=traces, as_of=as_of,
+                             include_superseded=include_superseded)
 
 
 # --- auto-recall для shell-хуков ------------------------------------------------
@@ -855,6 +1253,7 @@ class HookIn(BaseModel):
     min_score: float = Field(0.015, ge=0.0, le=1.0)
     max_chars: int = Field(900, ge=100, le=4000)
     stem_boost: float = Field(0.02, ge=0.0, le=0.5)
+    traces: bool = Field(False)
 
 
 @app.post("/recall_hook", dependencies=[Depends(require_token)])
@@ -871,7 +1270,8 @@ async def recall_hook(body: HookIn):
         return {"context": "", "n": 0, "reason": "short"}
     res = await _recall_run(q=q, limit=max(body.limit * 3, 8),
                             budget=body.budget * 3,
-                            max_chars=min(body.max_chars, 500))
+                            max_chars=min(body.max_chars, 500),
+                            traces=body.traces, track_hits=False)
     q_stems = _stems(q)
     if not q_stems:
         return {"context": "", "n": 0, "reason": "no-stems"}

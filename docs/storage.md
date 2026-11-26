@@ -1,8 +1,9 @@
 # Хранилище
 
 Один файл: `/srv/contextd/context.db` в режиме WAL. Бэкап — копия файла (вместе с
-`-wal`, либо через `sqlite3 .backup`). На боевой базе на 16.11.2026: 9 212 фактов,
-177 МБ, средняя длина записи 615 символов.
+`-wal`, либо через `sqlite3 .backup`). На боевой базе на 26.11.2026: 90 192 записи,
+415 МБ — почти всё это следы ходов (`reasoning`, `code`, `tool`), содержательных
+фактов 317. Миграция окон валидности на таком объёме (бэкфилл `valid_from`) — 7 с.
 
 ## Схема
 
@@ -18,7 +19,10 @@ CREATE TABLE facts(
   priority INTEGER NOT NULL DEFAULT 50,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  hits INTEGER NOT NULL DEFAULT 0
+  hits INTEGER NOT NULL DEFAULT 0,
+  valid_from TEXT NOT NULL DEFAULT '',   -- когда запись стала верной
+  invalid_at TEXT,                        -- когда погашена (NULL = живая)
+  superseded_by INTEGER                   -- id записи, которая её заменила
 );
 CREATE UNIQUE INDEX ux_facts ON facts(topic, kind, text);   -- точный дубль невозможен
 CREATE INDEX ix_facts_topic ON facts(topic);
