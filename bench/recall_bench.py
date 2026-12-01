@@ -124,7 +124,11 @@ def main() -> int:
     forced = {}
     for chunk in filter(None, args.weights.split(",")):
         k, _, v = chunk.partition("=")
-        forced[k.strip()] = float(v)
+        v = v.strip()
+        try:
+            forced[k.strip()] = float(v)
+        except ValueError:
+            forced[k.strip()] = v   # не только веса: layers=true, include_expired=true
     configs = CONFIGS if args.compare else [("default", forced)]
     print(f"{'config':<10} {'hits':>6} {'MRR':>6} {'med,ms':>7} {'p90,ms':>7}")
     for name, extra in configs:

@@ -307,7 +307,9 @@ ENT_MAX_DF = int(os.environ.get("CONTEXTD_ENT_MAX_DF", "92"))
 # может отстать от самой новой на 3 % base, то есть ~2,3 позиции векторного
 # ранга. Нормировка на max_rrf обязательна: сырые веса каналов берутся из env,
 # и правка CONTEXTD_FTS_W молча меняла бы силу свежести.
-TEMPORAL_W = float(os.environ.get("CONTEXTD_TEMPORAL_W", "0.03"))
+# Кламп обязателен: env не проходит через валидацию FastAPI, и CONTEXTD_TEMPORAL_W=0.5
+# даёт 50 % надбавки — свежесть переворачивает выдачу, а в ответе это не видно.
+TEMPORAL_W = max(0.0, min(0.08, float(os.environ.get("CONTEXTD_TEMPORAL_W", "0.03"))))
 TEMPORAL_BUCKET = 0.05         # шаг по (1 - exp(-age/tau)); 20 бакетов = весь диапазон
 TEMPORAL_BUCKETS = 20
 # tau = TTL/2: к моменту истечения срока запись стоит внизу временной шкалы.
@@ -1738,13 +1740,20 @@ async def _recall_run(
         flow.append((fact, rrf, layer))
 
     caps = _layer_caps(budget, has_l3=any(buckets["L3"]))
+    nominal = dict(caps)      # кэпы до перетока — для поля base в ответе
     items, lines, used = [], [], 0
+    # Токены считаются на слой, а не на ответ: кэп слоя сравнивается с тем, что
+    # потратил он сам, иначе L1 недополучал ровно столько, сколько съел L0
+    # (замер: cap 417, а в L1 влезало 220).
+    layer_tok: dict[str, int] = {L: 0 for L in LAYER_ORDER}
+    item_tok: dict[int, int] = {}
     per_topic_count: dict[str, int] = {}
     dropped_topic = 0
+    dropped_layer = 0
     layer_info: dict[str, dict] = {}
 
     def _add(fact, rrf, layer: str, cap: int) -> bool:
-        nonlocal used, dropped_topic
+        nonlocal used, dropped_topic, dropped_layer
         if len(items) >= limit:
             return False
         topic = fact["topic"]
@@ -1760,12 +1769,19 @@ async def _recall_run(
         chars = max_chars if not layered else min(max_chars, LAYER_CHARS[layer])
         text = _shorten(fact["text"], chars)
         line = f"[{topic}/{fact['kind']}] {text}"
+        if layered:
+            # LLM-потребитель context читает строки, а не JSON: без маркера он
+            # не отличает правило L0 от архива L2 и не знает возраста.
+            line += f"  \u27e8{layer}\u00b7{int(_age_days(fact))}d\u27e9"
         if fact["tags"]:
             line += "  #" + " #".join(fact["tags"].split())
         cost = _tokens(line)
-        if used + cost > cap or (used + cost > budget and items):
+        if layer_tok[layer] + cost > cap or (used + cost > budget and items):
+            dropped_layer += 1
             return False
         used += cost
+        layer_tok[layer] += cost
+        item_tok[fact["id"]] = cost
         per_topic_count[topic] = per_topic_count.get(topic, 0) + 1
         items.append(
             {
@@ -1782,6 +1798,9 @@ async def _recall_run(
                 "pinned": bool(fact["pinned"]),
                 "priority": fact.get("priority", PRIORITY_DEFAULT),
                 "score": round(_score((fact, rrf)), 5),
+                # RRF до веса приоритета: иначе не отличить «поднялось по
+                # релевантности» от «поднялось приоритетом».
+                "base_score": round(rrf, 5),
                 "layer": layer,
                 "age_days": round(_age_days(fact), 1),
                 # Окна жизни в выдаче. valid_from/invalid_at закрывают вопрос
@@ -1810,20 +1829,19 @@ async def _recall_run(
         lines.append("- " + line)
         return True
 
+    final_cap: dict[str, int] = {}
     if layered:
         residual = 0
         for layer in LAYER_ORDER:
             cap = caps[layer] + residual
-            before = len(items)
-            before_tok = used
+            final_cap[layer] = cap
             for fact, rrf in buckets[layer]:
                 if len(items) >= limit:
                     break
                 _add(fact, rrf, layer, cap)
             # Переток вниз по одному шагу: у слоя нет кандидатов — весь кэп уходит
             # дальше, слой упёрся в лимит выдачи — остаток тоже не должен пропасть.
-            residual = max(0, cap - (used - before_tok))
-            layer_info[layer] = {"cap": cap, "used": len(items) - before}
+            residual = max(0, cap - layer_tok[layer])
     else:
         # Поиск: один проход в порядке score, слой — метка и граница обрезки.
         # Квоты тут работают против запроса: место занимает роль записи, а не
@@ -1832,11 +1850,7 @@ async def _recall_run(
             if len(items) >= limit:
                 break
             _add(fact, rrf, layer, budget)
-        counted = {L: 0 for L in LAYER_ORDER}
-        for it in items:
-            counted[it["layer"]] += 1
-        for layer in LAYER_ORDER:
-            layer_info[layer] = {"cap": budget, "used": counted[layer]}
+        final_cap = {L: budget for L in LAYER_ORDER}
 
     if len(items) < limit:
         # Добор: снимаем лимит темы. В режиме слоёв порядок остаётся по слоям,
@@ -1849,8 +1863,21 @@ async def _recall_run(
                 break
             if fact["id"] in have:
                 continue
-            if _add(fact, rrf, layer, budget):
+            # Добор тоже уважает кэп слоя: иначе он доливает L0 поверх квоты, и
+            # в ответе пять правил там, где разрешено три.
+            if _add(fact, rrf, layer, final_cap.get(layer, budget)):
                 have.add(fact["id"])
+
+    # Статистика слоёв — после добора и в токенах: used в штуках клиент читает
+    # как токены и получает расхождение в десятки раз.
+    for layer in LAYER_ORDER:
+        n = sum(1 for it in items if it["layer"] == layer)
+        layer_info[layer] = {
+            "cap": final_cap.get(layer, budget),
+            "base": nominal.get(layer, budget),
+            "used": layer_tok[layer],
+            "n": n,
+        }
 
     if track_hits and items:
         # hits — единственный сигнал «этот факт реально пригодился». Без него
@@ -1872,7 +1899,8 @@ async def _recall_run(
         "tokens_est": used,
         "budget": budget,
         "dropped": {"dup": dropped_dup, "topic": dropped_topic,
-                    "cands": len(ordered)},
+                    "layer": dropped_layer, "cands": len(ordered)},
+        "temporal_w": temporal_w,
         "vectors": bool(EMBED_URL and (_q_ready or _vec_ready)),
         "as_of": as_of or "",
         # Честный промах: пустой запрос — это «дай свежее», непустой без
