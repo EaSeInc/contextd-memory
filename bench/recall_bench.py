@@ -91,6 +91,17 @@ def _p90(xs: list[float]) -> float:
     return xs[min(len(xs) - 1, int(0.9 * len(xs)))]
 
 
+def health_facts(base: str, token: str):
+    """Сколько записей в базе, с которой мерили. None — /health не ответил."""
+    try:
+        req = urllib.request.Request(base + "/health", headers={"X-Context-Token": token})
+        body = json.loads(urllib.request.urlopen(req, timeout=15).read())
+        return {"facts": body.get("facts"), "vec_rows": body.get("vec_rows"),
+                "entities": body.get("entities"), "db": body.get("db")}
+    except Exception as exc:      # noqa: BLE001 — диагностика, а не логика
+        return {"error": str(exc)[:120]}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default=os.environ.get("CONTEXTD_URL", "http://127.0.0.1:8090"))
@@ -120,7 +131,10 @@ def main() -> int:
         print("пустой gold-набор", file=sys.stderr)
         return 2
 
-    out = {"url": base, "n": len(gold), "runs": {}}
+    # Снимок базы обязателен: за два часа работы прод вырос на 4 290 записей, и
+    # тот же gold-набор просел на 39 попаданий. Число hits без "facts" — не
+    # замер, а шум: сравнивать прогоны можно только на одинаковом снимке.
+    out = {"url": base, "n": len(gold), "facts": health_facts(base, token), "runs": {}}
     forced = {}
     for chunk in filter(None, args.weights.split(",")):
         k, _, v = chunk.partition("=")
