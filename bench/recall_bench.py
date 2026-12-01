@@ -64,7 +64,8 @@ def rank_of(body: dict, needle: str) -> int:
     return 0
 
 
-def run(base: str, token: str, gold: list[dict], extra: dict, warm: bool = True) -> dict:
+def run(base: str, token: str, gold: list[dict], extra: dict, warm: bool = True,
+        budget: int = 400, limit: int = 5) -> dict:
     if warm:  # первый вызов всегда медленный: прогрев модели эмбеддингов
         try:
             recall(base, token, "прогрев", {"limit": 1, "budget": 100})
@@ -72,7 +73,7 @@ def run(base: str, token: str, gold: list[dict], extra: dict, warm: bool = True)
             return {"error": str(exc)}
     rows, lat = [], []
     for case in gold:
-        body, ms = recall(base, token, case["q"], {"limit": 5, "budget": 400, **extra})
+        body, ms = recall(base, token, case["q"], {"limit": limit, "budget": budget, **extra})
         lat.append(ms)
         rows.append({"q": case["q"], "needle": case["needle"], "ms": round(ms),
                      "rank": rank_of(body, case["needle"]),
@@ -100,6 +101,11 @@ def main() -> int:
     ap.add_argument("--noise", action="append", default=[],
                     help="посторонний запрос: должно быть пусто/низкий скор (можно несколько)")
     ap.add_argument("--json", metavar="PATH", help="сохранить сырые результаты")
+    ap.add_argument("--budget", type=int, default=400,
+                    help="бюджет ответа: 400 — регресс-контроль, 800 — целевой")
+    ap.add_argument("--limit", type=int, default=5, help="сколько записей просить")
+    ap.add_argument("--weights", default="", metavar="k=v,...",
+                    help="переопределить веса каналов: fts_w=1,vec_w=0,ent_w=0,temporal_w=0")
     args = ap.parse_args()
 
     token = args.token or token_from_env_file(args.env_file)
@@ -115,10 +121,14 @@ def main() -> int:
         return 2
 
     out = {"url": base, "n": len(gold), "runs": {}}
-    configs = CONFIGS if args.compare else [("default", {})]
+    forced = {}
+    for chunk in filter(None, args.weights.split(",")):
+        k, _, v = chunk.partition("=")
+        forced[k.strip()] = float(v)
+    configs = CONFIGS if args.compare else [("default", forced)]
     print(f"{'config':<10} {'hits':>6} {'MRR':>6} {'med,ms':>7} {'p90,ms':>7}")
     for name, extra in configs:
-        res = run(base, token, gold, extra)
+        res = run(base, token, gold, extra, budget=args.budget, limit=args.limit)
         if "error" in res:
             print(f"{name:<10} ошибка: {res['error']}")
             continue
@@ -134,7 +144,7 @@ def main() -> int:
                       f"{r['q'][:34]:<34} → {r['needle']}")
 
     for q in args.noise:
-        body, ms = recall(base, token, q, {"limit": 5, "budget": 400})
+        body, ms = recall(base, token, q, {"limit": args.limit, "budget": args.budget})
         items = body.get("items") or []
         top = items[0]["score"] if items else None
         out.setdefault("noise", []).append({"q": q, "items": len(items), "top_score": top, "ms": round(ms)})

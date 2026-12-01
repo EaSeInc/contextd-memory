@@ -337,6 +337,14 @@ LAYER_CHARS = {"L0": 250, "L1": 220, "L2": 180, "L3": 120}
 # теме бывает до 27, поэтому 3, а не больше.
 LAYER_PER_TOPIC = {"L0": 3}
 LAYER_FRESH_DAYS = 14.0
+# Слои — режим «дай контекст», а не «найди это». Квоты по слоям гарантируют,
+# что в фиксированном бюджете будут и правила, и рабочая память, и архив, —
+# но платят за это порядком: запись, идеально совпавшая с запросом, уезжает
+# вниз, потому что её слой исчерпал квоту. Замер на gold-200 (fts-only,
+# budget=400, limit=5): квоты дали hits 105/220 против 148/220 без них.
+# Поэтому по умолчанию — поиск по score (слой остаётся меткой и границей
+# обрезки), а квоты включаются явно: layers=true или CONTEXTD_LAYERS=1.
+LAYER_MODE_DEFAULT = os.environ.get("CONTEXTD_LAYERS", "0") == "1"
 
 
 def _layer_caps(budget: int, has_l3: bool = True) -> dict[str, int]:
@@ -1539,6 +1547,7 @@ async def _recall_run(
     include_superseded: bool = False,
     include_expired: bool = False,
     track_hits: bool = True,
+    layered: bool = LAYER_MODE_DEFAULT,
 ) -> dict:
     """Гибридный поиск: FTS (OR по словам) + вектор, RRF с весом priority.
 
@@ -1712,6 +1721,7 @@ async def _recall_run(
         return "L2"
 
     buckets: dict[str, list] = {L: [] for L in LAYER_ORDER}
+    flow: list = []          # те же записи, но единым списком в порядке score
     seen_stems: list[set] = []
     dropped_dup = 0
     # Дедуп до слоёв, а не внутри выдачи: один и тот же факт иначе попадает в L0
@@ -1723,7 +1733,9 @@ async def _recall_run(
                 dropped_dup += 1
                 continue
             seen_stems.append(st)
-        buckets[_classify(fact)].append((fact, rrf))
+        layer = _classify(fact)
+        buckets[layer].append((fact, rrf))
+        flow.append((fact, rrf, layer))
 
     caps = _layer_caps(budget, has_l3=any(buckets["L3"]))
     items, lines, used = [], [], 0
@@ -1736,11 +1748,16 @@ async def _recall_run(
         if len(items) >= limit:
             return False
         topic = fact["topic"]
-        pt = LAYER_PER_TOPIC.get(layer, per_topic)
+        # per_topic=3 для L0 — тоже привилегия режима context: в поиске
+        # третья запись одной темы вытесняет чужую, более подходящую.
+        pt = LAYER_PER_TOPIC.get(layer, per_topic) if layered else per_topic
         if per_topic_count.get(topic, 0) >= pt:
             dropped_topic += 1
             return False
-        chars = min(max_chars, LAYER_CHARS[layer])
+        # В поиске границу задаёт max_chars запроса: слойный кэп тут резал бы
+        # тексты до 180–220 символов и выбрасывал хвосты, где лежит ответ
+        # (7 попаданий из 220 на gold-200).
+        chars = max_chars if not layered else min(max_chars, LAYER_CHARS[layer])
         text = _shorten(fact["text"], chars)
         line = f"[{topic}/{fact['kind']}] {text}"
         if fact["tags"]:
@@ -1793,32 +1810,47 @@ async def _recall_run(
         lines.append("- " + line)
         return True
 
-    residual = 0
-    for layer in LAYER_ORDER:
-        cap = caps[layer] + residual
-        before = len(items)
-        before_tok = used
-        for fact, rrf in buckets[layer]:
-            if len(items) >= limit:
-                break
-            _add(fact, rrf, layer, cap)
-        # Переток вниз по одному шагу: у слоя нет кандидатов — весь кэп уходит
-        # дальше, слой упёрся в лимит выдачи — остаток тоже не должен пропасть.
-        residual = max(0, cap - (used - before_tok))
-        layer_info[layer] = {"cap": cap, "used": len(items) - before}
-
-    if len(items) < limit:
-        # Добор: снимаем лимит темы, но порядок остаётся по слоям, иначе
-        # доборщик первым делом зальёт ответ кусками одного разговора.
-        have = {i["id"] for i in items}
+    if layered:
+        residual = 0
         for layer in LAYER_ORDER:
+            cap = caps[layer] + residual
+            before = len(items)
+            before_tok = used
             for fact, rrf in buckets[layer]:
                 if len(items) >= limit:
                     break
-                if fact["id"] in have:
-                    continue
-                if _add(fact, rrf, layer, budget):
-                    have.add(fact["id"])
+                _add(fact, rrf, layer, cap)
+            # Переток вниз по одному шагу: у слоя нет кандидатов — весь кэп уходит
+            # дальше, слой упёрся в лимит выдачи — остаток тоже не должен пропасть.
+            residual = max(0, cap - (used - before_tok))
+            layer_info[layer] = {"cap": cap, "used": len(items) - before}
+    else:
+        # Поиск: один проход в порядке score, слой — метка и граница обрезки.
+        # Квоты тут работают против запроса: место занимает роль записи, а не
+        # совпадение (замер: 148 → 105 попаданий из 220).
+        for fact, rrf, layer in flow:
+            if len(items) >= limit:
+                break
+            _add(fact, rrf, layer, budget)
+        counted = {L: 0 for L in LAYER_ORDER}
+        for it in items:
+            counted[it["layer"]] += 1
+        for layer in LAYER_ORDER:
+            layer_info[layer] = {"cap": budget, "used": counted[layer]}
+
+    if len(items) < limit:
+        # Добор: снимаем лимит темы. В режиме слоёв порядок остаётся по слоям,
+        # иначе доборщик первым делом зальёт ответ кусками одного разговора.
+        have = {i["id"] for i in items}
+        rest = ([(f, r, l) for l in LAYER_ORDER for f, r in buckets[l]]
+                if layered else flow)
+        for fact, rrf, layer in rest:
+            if len(items) >= limit:
+                break
+            if fact["id"] in have:
+                continue
+            if _add(fact, rrf, layer, budget):
+                have.add(fact["id"])
 
     if track_hits and items:
         # hits — единственный сигнал «этот факт реально пригодился». Без него
@@ -1852,6 +1884,10 @@ async def _recall_run(
         # Сколько слою досталось бюджета и сколько записей он занял. `used: 0` при
         # непустом cap — это не пустой слой, а «упёрлись в limit раньше».
         "layers": layer_info,
+        # search — порядок по совпадению, слой только метка; context — квоты
+        # по слоям (layers=true). Одно слово в ответе, чтобы было видно, каким
+        # режимом его собрали, не сверяясь с запросом.
+        "layer_mode": "context" if layered else "search",
     }
 
 
@@ -1867,6 +1903,7 @@ async def recall(
     vec_w: float = Query(1.0, ge=0.0, le=5.0),
     ent_w: float = Query(0.8, ge=0.0, le=5.0),
     temporal_w: float = Query(TEMPORAL_W, ge=0.0, le=0.08),
+    layers: bool = Query(LAYER_MODE_DEFAULT),
     recency_w: float = Query(0.0, ge=0.0, le=2.0),
     recency_days: float = Query(14.0, ge=1.0, le=365.0),
     rerank: bool = Query(False),
@@ -1880,7 +1917,7 @@ async def recall(
     return await _recall_run(q=q, limit=limit, budget=budget, max_chars=max_chars,
                              per_topic=per_topic, dedup=dedup, fts_w=fts_w, vec_w=vec_w,
                              ent_w=ent_w,
-                             temporal_w=temporal_w,
+                             temporal_w=temporal_w, layered=layers,
                              recency_w=recency_w, recency_days=recency_days,
                              rerank=rerank, rerank_n=rerank_n, chat_w=chat_w,
                              traces=traces, as_of=as_of,

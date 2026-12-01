@@ -48,7 +48,8 @@ def test_l0_takes_three_per_topic(mod, client):
             "text": t, "topic": "slottest", "kind": "constraint",
             "embed": False}).json()
         ids.append(r["id"])
-    got = client.get("/recall", params={"q": "", "limit": 10, "budget": 800,
+    # per_topic=3 для L0 — свойство режима context, поэтому включаем его явно.
+    got = client.get("/recall", params={"q": "", "limit": 10, "budget": 800, "layers": "true",
                                         "fts_w": 1, "vec_w": 0, "ent_w": 0}).json()
     l0 = [i for i in got["items"] if i["layer"] == "L0"]
     assert len(l0) == 3, f"ожидали кэп per_topic=3, получили {len(l0)}"
@@ -80,8 +81,113 @@ def test_old_code_fact_lands_in_l2(mod, client):
         con.commit()
     finally:
         con.close()
-    got = client.get("/recall", params={"q": "", "limit": 5, "budget": 800,
+    # crop_limit по слою — свойство режима context; в поиске граница общая.
+    got = client.get("/recall", params={"q": "", "limit": 5, "budget": 800, "layers": "true",
                                         "fts_w": 1, "vec_w": 0, "ent_w": 0}).json()
     item = [i for i in got["items"] if i["id"] == r["id"]][0]
     assert item["layer"] == "L2"
     assert item["crop_limit"] == 180
+
+
+def test_default_mode_is_search(mod, client):
+    """По умолчанию слой — метка, а порядок по совпадению: квоты стоили 43 попадания из 220."""
+    client.post("/remember", json={"text": "заметка про квоты слоёв и порядок выдачи целиком",
+                                   "topic": "mode", "kind": "fact", "embed": False})
+    got = client.get("/recall", params={"q": "", "limit": 5, "budget": 800,
+                                        "fts_w": 1, "vec_w": 0, "ent_w": 0}).json()
+    assert got["layer_mode"] == "search"
+    assert got["layers"]["L0"]["cap"] == 800      # кэп не режет, бюджет общий
+    assert sum(v["cap"] for v in got["layers"].values()) > 800
+
+
+def test_context_mode_reports_caps(mod, client):
+    client.post("/remember", json={"text": "решение про режим контекста и квоты бюджета",
+                                   "topic": "mode", "kind": "decision", "embed": False})
+    got = client.get("/recall", params={"q": "", "limit": 5, "budget": 800, "layers": "true",
+                                        "fts_w": 1, "vec_w": 0, "ent_w": 0}).json()
+    assert got["layer_mode"] == "context"
+    # cap в ответе — уже с перетоком остатка, поэтому сумма может превышать
+    # бюджет; исходные доли проверяет test_caps_sum_to_budget.
+    assert got["layers"]["L0"]["cap"] >= mod._layer_caps(800)["L0"]
+
+
+def test_context_mode_cuts_l0_quota(mod, client):
+    """Квота L0 ограничивает не число записей, а токены — и в context их меньше, чем в search."""
+    texts = [
+        "решение печатать корпус соплом ноль шесть на скорости сто миллиметров",
+        "решение сушить катушку четыре часа при шестидесяти пяти градусах",
+        "решение ставить поддержки только от стола и никогда от модели сверху",
+        "решение чистить латунное сопло латунной щёткой строго на холодную",
+        "решение хранить запасные катушки в боксе с силикагелем на полке",
+        "решение мерить первый слой щупом и править офсет каждую катушку",
+    ]
+    for i, t in enumerate(texts):
+        client.post("/remember", json={
+            "text": t, "topic": f"q{i}", "kind": "decision", "embed": False})
+    common = {"q": "", "limit": 8, "budget": 400, "fts_w": 1, "vec_w": 0, "ent_w": 0}
+    search = client.get("/recall", params=common).json()
+    ctx = client.get("/recall", params={**common, "layers": "true"}).json()
+    assert search["layer_mode"] == "search" and ctx["layer_mode"] == "context"
+    used_search = search["layers"]["L0"]["used"]
+    used_ctx = ctx["layers"]["L0"]["used"]
+    assert used_ctx < used_search, f"квота не срезала L0: {used_ctx} против {used_search}"
+    assert ctx["tokens_est"] <= 400
+
+
+LONG = [
+    "катушку петг после печати обязательно убирают в герметичный бокс с силикагелем иначе влага убивает адгезию",
+    "сопло после простоя протирают влажной салфеткой и продувают холодным воздухом чтобы исключить засохший пластик",
+    "стол прогревают до семидесяти пяти градусов и держат десять минут перед стартом первого слоя",
+    "адгезию проверяют по юбке первого слоя: если юбка рвётся на углах, стол моют и наносят клей заново",
+    "вентилятор обдува детали включают только после второго слоя иначе мосты провисают и углы заворачиваются",
+    "крышку корпуса печатают с поддержками из растворимого деревца чтобы не сломать тонкие рёбра жёсткости",
+    "шов между стенками зашивают тонкой стенкой на малой скорости и включают ретракт чтобы убрать наплывы",
+    "нить подаётся через тефлоновую трубку, а при замене материала трубку продувают и обрезают конец",
+    "натяжение ремня проверяют щипком на длинной оси: провис больше миллиметра даёт сдвиг слоёв",
+    "экраны дисплея чистят изопропиловым спиртом и микрофиброй, ацетон оставляет матовые пятна",
+    "прошивку контроллера обновляют только по кабелю, потому что по воздуху большие образы рвутся",
+    "вектора эмбеддингов лежат в квантованном индексе, и после смены модели индекс пересобирают целиком",
+]
+
+
+def test_empty_l0_gives_its_cap_to_l1(mod, client):
+    """L0 пуст — его 270 токенов должны уйти в L1, а не пропасть."""
+    for i, t in enumerate(LONG):
+        client.post("/remember", json={"text": t, "topic": f"q{i}", "kind": "chat",
+                                       "embed": False})
+    got = client.get("/recall", params={"q": "", "limit": 40, "budget": 800, "layers": "true",
+                                        "fts_w": 1, "vec_w": 0, "ent_w": 0}).json()
+    assert got["layers"]["L0"]["used"] == 0
+    assert got["layers"]["L1"]["cap"] == 270 + 390      # 270 (L0) + 390 (L1 + доля пустого L3)
+    assert got["layers"]["L1"]["used"] == len(LONG)     # без перетока в L1 влезает 10 из 12
+
+
+def test_dedup_before_layers_keeps_better_copy(mod, client):
+    """Дубль схлопывается до распределения: выживает более релевантная копия,
+    а не та, что случайно оказалась в верхнем слое."""
+    a = "правило про сопло ноль шесть и петг на ад5х при печати корпуса детали"
+    b = "правило про сопло ноль шесть и петг на ад5х при печати корпуса крышки"
+    client.post("/remember", json={"text": a, "topic": "rules", "kind": "constraint",
+                                   "priority": 0, "embed": False})
+    client.post("/remember", json={"text": b, "topic": "chatty", "kind": "chat",
+                                   "priority": 100, "embed": False})
+    got = client.get("/recall", params={"q": "", "limit": 10, "budget": 800,
+                                        "fts_w": 1, "vec_w": 0, "ent_w": 0}).json()
+    assert len(got["items"]) == 1
+    assert got["items"][0]["kind"] == "chat"     # выжила лучшая по score, а не L0-копия
+
+
+def test_expired_duplicate_does_not_hold_l3_share(mod, client):
+    """Дубль в L3 схлопывается до расчёта кэпов: L3 не держит свою долю."""
+    base = "правило про сопло ноль шесть и петг на ад5х при печати корпуса детали"
+    client.post("/remember", json={"text": base + " крышки", "topic": "print",
+                                   "kind": "chat", "priority": 100, "embed": False})
+    client.post("/remember", json={"text": base + " детали", "topic": "archive",
+                                   "kind": "chat", "priority": 0,
+                                   "expires_at": "2020-01-01T00:00:00+00:00",
+                                   "embed": False})
+    got = client.get("/recall", params={"q": "", "limit": 10, "budget": 800, "layers": "true",
+                                        "fts_w": 1, "vec_w": 0, "ent_w": 0,
+                                        "include_expired": True}).json()
+    assert got["layers"]["L3"]["used"] == 0
+    assert got["layers"]["L1"]["cap"] == 390 + 270   # 60 от пустого L3 + 270 перетока L0
