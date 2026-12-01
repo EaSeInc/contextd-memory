@@ -354,6 +354,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now contextd
 | `docs/benchmarks.md` | методика замеров и прогоны |
 | `docs/ops.md` | развёртывание, служба, бэкапы, диагностика |
 | `docs/design-notes.md` | найденные ошибки проектирования и принятые решения |
+| `docs/roadmap.md` | план развития: 13 возможностей, волны, критерии готовности, что отвергнуто |
 
 ## Лицензия
 
