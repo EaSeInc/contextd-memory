@@ -22,7 +22,11 @@ CREATE TABLE facts(
   hits INTEGER NOT NULL DEFAULT 0,
   valid_from TEXT NOT NULL DEFAULT '',   -- когда запись стала верной
   invalid_at TEXT,                        -- когда погашена (NULL = живая)
-  superseded_by INTEGER                   -- id записи, которая её заменила
+  superseded_by INTEGER,                  -- id записи, которая её заменила
+  expires_at TEXT,                        -- когда перестаёт выдаваться (NULL = бессрочно)
+  review_after TEXT,                      -- когда показать на ревью
+  duplicate_count INTEGER NOT NULL DEFAULT 0,  -- сколько раз приезжала повторно
+  revision_count INTEGER NOT NULL DEFAULT 0    -- какая это версия утверждения
 );
 CREATE UNIQUE INDEX ux_facts ON facts(topic, kind, text);   -- точный дубль невозможен
 CREATE INDEX ix_facts_topic ON facts(topic);
@@ -64,6 +68,34 @@ CREATE VIRTUAL TABLE fact_vec USING vec0(
   раздувают основную таблицу; потерялись — `/reindex` досчитает.
 - **`savepoints` нет, коммит на каждую запись.** Запись редкая (десятки в час),
   транзакции на пачку — оверинжиниринг.
+
+## Срок жизни и ревью
+
+Три колонки отвечают на разные вопросы, и путать их нельзя:
+
+| Колонка | Вопрос | Что происходит |
+|---|---|---|
+| `invalid_at` | «это перестало быть правдой» | запись погашена новой версией, видна через `include_superseded` |
+| `expires_at` | «это устарело само по себе» | не выдаётся, но лежит в базе; `include_expired` покажет |
+| `review_after` | «это пора перепроверить» | выдаётся как обычно, но с `stale: true` |
+
+TTL ставится по `kind` (переопределяется `ttl_days` или явным `expires_at` в
+`/remember`). Значения — переменные окружения, не константы в коде:
+
+| kind | TTL | ревью |
+|---|---|---|
+| `config`, `preference` | 90 дней | 30 дней |
+| `discovery`, `pattern`, `decision` | 180 дней | 60 дней |
+| `architecture`, `bugfix`, `policy` | 365 дней | 180 дней |
+| `fact`, `constraint` | бессрочно | — |
+
+`fact` и `constraint` намеренно без TTL: «сопло 0.6» и «в PG не писать пароли»
+не протухают оттого, что прошёл год. Протухание — про состояния мира
+(конфиг, версии, решения), а не про знание.
+
+Старые записи при миграции TTL **не получают**: `expires_at` остаётся NULL.
+Массовая простановка дат задним числом погасила бы разом часть памяти, которую
+никто не просил трогать.
 
 ## Миграции
 

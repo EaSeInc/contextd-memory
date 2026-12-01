@@ -23,10 +23,15 @@
 ## GET /health
 
 ```json
-{"ok": true, "facts": 9212, "pinned": 3, "vectors": true,
+{"ok": true, "facts": 9212, "pinned": 3, "expired": 0, "due_review": 4,
+ "with_ttl": 812, "vectors": true,
  "qdrant": false, "qdrant_points": null, "sqlite_vec": true,
  "db": "/srv/contextd/context.db"}
 ```
+
+`expired` и `due_review` — разные счётчики: первое уже не выдаётся, второе ещё
+выдаётся, но просит внимания (`stale: true` в `/recall`). `with_ttl` — сколько
+записей вообще имеют срок жизни: если он годами ноль, TTL никто не ставит.
 
 `qdrant: false` при `sqlite_vec: true` и `vectors: true` — рабочая конфигурация,
 а не деградация. `/health` отвечает без токена, чтобы работал мониторинг.
@@ -48,6 +53,14 @@ curl -s -X POST localhost:8090/remember \
 | `source` | str | `manual` | кто положил: `manual`, `skills-index`, `chat-index` |
 | `pinned` | bool | `false` | попадает в `/context` всегда, priority 100 |
 | `priority` | int 1–100 | по `kind` | явно перебивает автоматический |
+| `ttl_days` | int | по `kind` | через сколько дней запись перестанет выдаваться |
+| `expires_at` | ISO-8601 | — | явная дата протухания, перебивает `ttl_days` |
+| `review_after` | ISO-8601 | по `kind` | когда показать запись на ревью |
+
+TTL по умолчанию ставится только для «состояний мира»: `config`/`preference` —
+90 дней, `decision`/`discovery`/`pattern` — 180, `architecture`/`bugfix`/`policy` —
+365. `fact` и `constraint` бессрочны. Подробнее — `storage.md`, раздел «Срок жизни
+и ревью».
 
 Ответ всегда `ok: true` плюс исход:
 
@@ -98,12 +111,17 @@ curl -s -X POST localhost:8090/remember \
 | `rerank_n` | 12 | | сколько кандидатов отдать реранку |
 | `as_of` | — | ISO-8601 | состояние памяти на дату: запись видна, если уже существовала и ещё не была погашена |
 | `include_superseded` | false | | вернуть и погашенные, с полями `invalid_at` / `superseded_by` |
+| `include_expired` | false | | вернуть и протухшие по TTL (по умолчанию скрыты) |
 
 Погашенные записи (`invalid_at IS NOT NULL`) в обычную выдачу не идут: их место
 заняла новая версия того же решения. Из базы они не исчезают — `as_of=` и
 `include_superseded=true` достают историю. Гасятся только `decision`,
 `constraint` и `settings`; `fact` не гасится никогда — два верных факта с
 похожей формулировкой (БП на 450 и 1200 Вт) это не «устарело».
+
+Протухшие (`expires_at` в прошлом) скрыты так же по умолчанию: TTL, который не
+фильтрует выдачу, — это декорация, а не срок жизни. `include_expired=true` нужен
+для разбора «что у нас протухло», а не для повседневного поиска.
 
 
 Ответ:
@@ -115,7 +133,10 @@ curl -s -X POST localhost:8090/remember \
   "items": [
     {"id": 9137, "topic": "print/petg", "kind": "settings",
      "text": "PETG печатать: сопло 240, стол 80", "cropped": false,
-     "tags": "", "pinned": false, "priority": 65, "score": 0.03211}
+     "tags": "", "pinned": false, "priority": 65, "score": 0.03211,
+     "valid_from": "2026-11-04T09:12:00", "invalid_at": "", "superseded_by": null,
+     "expires_at": "2027-02-02T09:12:00", "review_after": "2026-12-04T09:12:00",
+     "stale": false, "duplicate_count": 2, "revision_count": 1}
   ],
   "tokens_est": 18,
   "budget": 800,
@@ -127,6 +148,13 @@ curl -s -X POST localhost:8090/remember \
 `dropped.cands` — сколько кандидатов дошло до сортировки, `dup` и `topic` — сколько
 выкинули ограничители. Если нужного факта нет, а `cands` большой — проблема в
 фильтрах выдачи или в отборе, а не в «поиск не работает»; диагностика — `docs/retrieval.md`.
+
+`valid_from` / `invalid_at` / `superseded_by` в выдаче — это не украшение: по ним
+видно, что факт был верен на дату и чем его заменили. `stale: true` значит
+«`review_after` прошёл» — запись ещё правдоподобна, но просит человеческого
+взгляда. `duplicate_count` — сколько раз то же утверждение приезжало повторно
+(признак важности и кандидат на будущее затухание). `revision_count` — какая это
+версия: 0 — исходная, 1 — первая правка, 2 — вторая.
 
 ## POST /recall_hook
 

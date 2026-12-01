@@ -16,7 +16,7 @@ import sqlite3
 import struct
 import threading
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -67,7 +67,11 @@ CREATE TABLE IF NOT EXISTS facts(
   hits INTEGER NOT NULL DEFAULT 0,
   valid_from TEXT NOT NULL DEFAULT '',
   invalid_at TEXT,
-  superseded_by INTEGER
+  superseded_by INTEGER,
+  expires_at TEXT,
+  review_after TEXT,
+  duplicate_count INTEGER NOT NULL DEFAULT 0,
+  revision_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_facts ON facts(topic, kind, text);
 CREATE INDEX IF NOT EXISTS ix_facts_topic ON facts(topic);
@@ -173,6 +177,44 @@ PRIORITY_BY_KIND = {
 }
 PRIORITY_DEFAULT = 50
 PRIORITY_MIN, PRIORITY_MAX = 1, 100
+
+# Срок жизни памяти по kind — идея engram: разные утверждения стареют с разной
+# скоростью. Настройка — env, потому что «сколько живёт decision» зависит от
+# проекта, а не от кода. Для fact/constraint TTL по умолчанию НЕ ставится:
+# «сопло 0.6» не протухает оттого, что прошёл год.
+TTL_DAYS_BY_KIND = {
+    "config": int(os.environ.get("CONTEXTD_TTL_CONFIG", "90")),
+    "preference": int(os.environ.get("CONTEXTD_TTL_PREFERENCE", "90")),
+    "discovery": int(os.environ.get("CONTEXTD_TTL_DISCOVERY", "180")),
+    "pattern": int(os.environ.get("CONTEXTD_TTL_PATTERN", "180")),
+    "decision": int(os.environ.get("CONTEXTD_TTL_DECISION", "180")),
+    "architecture": int(os.environ.get("CONTEXTD_TTL_ARCHITECTURE", "365")),
+    "bugfix": int(os.environ.get("CONTEXTD_TTL_BUGFIX", "365")),
+    "policy": int(os.environ.get("CONTEXTD_TTL_POLICY", "365")),
+}
+# Когда показать факт человеку на ревью. Всегда меньше TTL: просроченный
+# review — это «посмотри, ещё верно?», а не «удаляю».
+REVIEW_DAYS_BY_KIND = {
+    ("config", "preference"): int(os.environ.get("CONTEXTD_REVIEW_FAST", "30")),
+    ("discovery", "pattern", "decision"): int(os.environ.get("CONTEXTD_REVIEW_MID", "60")),
+    ("architecture", "bugfix", "policy"): int(os.environ.get("CONTEXTD_REVIEW_SLOW", "180")),
+}
+
+
+def _review_days_for(kind: str) -> int | None:
+    for kinds, days in REVIEW_DAYS_BY_KIND.items():
+        if kind in kinds:
+            return days
+    return None
+
+
+def _iso_plus(ts: str, days: int) -> str:
+    """Прибавить дни к ISO-метке. Пустая/битая метка — не повод падать."""
+    try:
+        return (datetime.fromisoformat(ts) + timedelta(days=days)).isoformat(timespec="seconds")
+    except (ValueError, TypeError):
+        return ""
+
 
 # Семантический merge включаем только там, где запись — отдельный факт.
 # У skill и chat «похожий текст» чаще означает нарезку одного файла на чанки
@@ -304,6 +346,17 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.commit()
         print("contextd: миграция — окна валидности (valid_from/invalid_at)", flush=True)
     con.execute("UPDATE facts SET valid_from=created_at WHERE valid_from='' OR valid_from IS NULL")
+    # Срок жизни и счётчики. Колонки добавляются пустыми: проставлять 9 тысячам
+    # старых фактов expires_at задним числом — значит разом погасить часть
+    # памяти, которую никто не просил трогать. TTL получают только новые записи.
+    if "expires_at" not in cols:
+        con.execute("ALTER TABLE facts ADD COLUMN expires_at TEXT")
+        con.execute("ALTER TABLE facts ADD COLUMN review_after TEXT")
+        con.execute("ALTER TABLE facts ADD COLUMN duplicate_count INTEGER NOT NULL DEFAULT 0")
+        con.execute("ALTER TABLE facts ADD COLUMN revision_count INTEGER NOT NULL DEFAULT 0")
+        con.commit()
+        print("contextd: миграция — TTL (expires_at/review_after/counters)", flush=True)
+    con.execute("CREATE INDEX IF NOT EXISTS ix_facts_expires ON facts(expires_at)")
     # Старый триггер висел на любом UPDATE: каждый инкремент hits и каждая
     # правка priority переписывали запись в FTS целиком. Теперь только по
     # тем колонкам, которые там действительно лежат.
@@ -609,6 +662,9 @@ class RememberIn(BaseModel):
     pinned: bool = False
     priority: int | None = None
     embed: bool = True  # False — только FTS, без вектора (следы хода)
+    ttl_days: int | None = None      # переопределить срок жизни
+    expires_at: str = ""             # явная дата протухания (ISO)
+    review_after: str = ""           # явная дата ревью (ISO)
 
 
 class BulkIn(BaseModel):
@@ -650,6 +706,18 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
             return {"id": None, "action": "skipped", "reason": why}
 
     ts = _now()
+    # Срок жизни и дата ревью: явное значение > kind > ничего. Старые факты
+    # при миграции не трогаем — expires_at остаётся NULL, и они живут как жили.
+    expires_at = (item.expires_at or "").strip()
+    if not expires_at:
+        ttl = item.ttl_days if item.ttl_days is not None else TTL_DAYS_BY_KIND.get(kind)
+        if ttl and int(ttl) > 0:
+            expires_at = _iso_plus(ts, int(ttl))
+    review_after = (item.review_after or "").strip()
+    if not review_after:
+        rdays = _review_days_for(kind)
+        if rdays:
+            review_after = _iso_plus(ts, rdays)
     nk = _nkey(text)
     con = _conn()
     fid = None
@@ -670,8 +738,11 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                 con.execute(
                     "UPDATE facts SET updated_at=?, "
                     "tags=CASE WHEN tags='' THEN ? ELSE tags END, "
-                    "pinned=max(pinned,?), priority=max(priority,?) WHERE id=?",
-                    (ts, tags, 1 if item.pinned else 0, prio, fid),
+                    "pinned=max(pinned,?), priority=max(priority,?), "
+                    "duplicate_count=duplicate_count+1, "
+                    "expires_at=COALESCE(NULLIF(?,''), expires_at), "
+                    "review_after=COALESCE(NULLIF(?,''), review_after) WHERE id=?",
+                    (ts, tags, 1 if item.pinned else 0, prio, expires_at, review_after, fid),
                 )
                 con.commit()
                 if sha:
@@ -707,7 +778,8 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     keep = text if len(text) > len(old_text) else old_text
                     con.execute(
                         "UPDATE facts SET text=?, tags=?, updated_at=?, "
-                        "pinned=max(pinned,?), priority=max(priority,?) WHERE id=?",
+                        "pinned=max(pinned,?), priority=max(priority,?), "
+                        "duplicate_count=duplicate_count+1 WHERE id=?",
                         (keep, merged_tags, ts, 1 if item.pinned else 0, prio, old_id),
                     )
                     con.execute(
@@ -722,16 +794,18 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
             if fid is None:
                 cur = con.execute(
                     "INSERT INTO facts(topic,kind,text,tags,source,pinned,priority,"
-                    "created_at,updated_at,valid_from) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?) "
+                    "created_at,updated_at,valid_from,expires_at,review_after) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(topic,kind,text) DO UPDATE SET "
                     "tags=excluded.tags, source=excluded.source, "
                     "pinned=max(facts.pinned, excluded.pinned), "
                     "priority=max(facts.priority, excluded.priority), "
-                    "updated_at=excluded.updated_at "
+                    "updated_at=excluded.updated_at, "
+                    "expires_at=COALESCE(excluded.expires_at, facts.expires_at), "
+                    "review_after=COALESCE(excluded.review_after, facts.review_after) "
                     "RETURNING id, (created_at = ?) AS created",
                     (topic, kind, text, tags, item.source, 1 if item.pinned else 0,
-                     prio, ts, ts, ts, ts),
+                     prio, ts, ts, ts, expires_at or None, review_after or None, ts),
                 )
                 row = cur.fetchone()
                 fid = row["id"]
@@ -742,10 +816,20 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                 )
                 con.commit()
                 if supersede is not None:
+                    prev = con.execute(
+                        "SELECT revision_count FROM facts WHERE id=?", (supersede,)
+                    ).fetchone()
                     con.execute(
                         "UPDATE facts SET invalid_at=?, superseded_by=? "
                         "WHERE id=? AND invalid_at IS NULL",
                         (ts, fid, supersede),
+                    )
+                    # revision_count растёт у новой версии: 0 — исходное
+                    # утверждение, 1 — первая правка, 2 — вторая. По нему
+                    # видно, сколько раз факт переписывали, не открывая историю.
+                    con.execute(
+                        "UPDATE facts SET revision_count=? WHERE id=?",
+                        ((prev["revision_count"] if prev else 0) + 1, fid),
                     )
                     con.commit()
                     action = "superseded"
@@ -772,9 +856,19 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
 
 def _near_dup(con: sqlite3.Connection, text: str, kind: str,
               threshold: float = 0.9) -> sqlite3.Row | None:
-    """Самый похожий факт того же kind выше порога. Кандидаты — через FTS."""
-    stems = _stems(text)
-    if len(stems) < 6:
+    """Самый похожий факт того же kind выше порога. Кандидаты — через FTS.
+
+    Числа из сравнения исключены: «порог 0.72» и «порог 0.85» — это одна и та
+    же фраза с новым значением, и по основам слов она совпадает на 1.0. Если
+    оставить числа в жаккаре, две — единственные — различающиеся основы дают
+    0.75 и порог никогда не берётся: вытеснение старой версии не срабатывает
+    там, где задумано. Сверка самих чисел идёт отдельно, в _remember_one.
+    """
+    def _nostr(st: set[str]) -> set[str]:
+        return {s for s in st if not any(ch.isdigit() for ch in s)}
+
+    stems = _nostr(_stems(text))
+    if len(stems) < 5:
         return None
     query = " OR ".join(f'"{s}"*' for s in sorted(stems)[:12])
     try:
@@ -789,7 +883,7 @@ def _near_dup(con: sqlite3.Connection, text: str, kind: str,
         return None
     best, best_score = None, threshold
     for r in rows:
-        score = _jaccard(stems, _stems(r["text"]))
+        score = _jaccard(stems, _nostr(_stems(r["text"])))
         if score >= best_score:
             best, best_score = r, score
     return best
@@ -801,6 +895,23 @@ async def health():
     try:
         facts = con.execute("SELECT COUNT(*) c FROM facts").fetchone()["c"]
         pinned = con.execute("SELECT COUNT(*) c FROM facts WHERE pinned=1").fetchone()["c"]
+        # Протухшее и просроченное ревью — два разных счётчика: первое уже не
+        # выдаётся, второе ещё выдаётся, но просит внимания. Смешивать их нельзя,
+        # иначе «память гниёт» не отличить от «память работает».
+        now_iso = _now()
+        expired = con.execute(
+            "SELECT COUNT(*) c FROM facts "
+            "WHERE expires_at IS NOT NULL AND expires_at<>'' AND expires_at <= ?",
+            (now_iso,),
+        ).fetchone()["c"]
+        due_review = con.execute(
+            "SELECT COUNT(*) c FROM facts WHERE review_after IS NOT NULL AND review_after<>'' "
+            "AND review_after <= ? AND invalid_at IS NULL",
+            (now_iso,),
+        ).fetchone()["c"]
+        with_ttl = con.execute(
+            "SELECT COUNT(*) c FROM facts WHERE expires_at IS NOT NULL AND expires_at<>''"
+        ).fetchone()["c"]
     finally:
         con.close()
     qpoints = None
@@ -827,6 +938,9 @@ async def health():
         "ok": True,
         "facts": facts,
         "pinned": pinned,
+        "expired": expired,
+        "due_review": due_review,
+        "with_ttl": with_ttl,
         "vectors": bool(EMBED_URL and (_q_ready or _vec_ready)),
         "qdrant": _q_ready,
         "qdrant_points": qpoints,
@@ -1046,10 +1160,19 @@ async def reindex(limit: int = Query(100000, ge=1, le=1000000)):
     return {"ok": True, "indexed": done, "total": len(rows), "backend": "qdrant" if _q_ready else "sqlite-vec"}
 
 
-def _valid_now(fact, as_of: str = "", include_superseded: bool = False) -> bool:
+def _valid_now(fact, as_of: str = "", include_superseded: bool = False,
+               include_expired: bool = False, now: str = "") -> bool:
     """Действует ли факт: сейчас, на дату as_of, или вообще когда-либо."""
     if include_superseded:
         return True
+    # fact приходит и Row, и dict — обращение к отсутствующей колонке бросает
+    # разные исключения, поэтому ловим оба.
+    try:
+        exp = fact["expires_at"]
+    except (IndexError, KeyError):
+        exp = None
+    if exp and not include_expired and exp <= (now or _now()):
+        return False
     vf = fact["valid_from"] or ""
     inv = fact["invalid_at"]
     if not as_of:
@@ -1076,6 +1199,7 @@ async def _recall_run(
     traces: bool = False,
     as_of: str = "",
     include_superseded: bool = False,
+    include_expired: bool = False,
     track_hits: bool = True,
 ) -> dict:
     """Гибридный поиск: FTS (OR по словам) + вектор, RRF с весом priority.
@@ -1117,6 +1241,19 @@ async def _recall_run(
     else:
         valid_f = " AND f.invalid_at IS NULL"
         valid_b = " AND invalid_at IS NULL"
+    # Протухшее не отдаётся по умолчанию. TTL — обещание «через N дней этого
+    # не будет в контексте»; если фильтра нет, TTL превращается в декорацию.
+    # Пустая строка трактуется как «бессрочно»: COALESCE в INSERT её не пишет,
+    # но унаследованные данные могли прийти откуда угодно.
+    now = _now()
+    if include_expired:
+        exp_f = exp_b = ""
+        epar_f: tuple = ()
+        epar_b: tuple = ()
+    else:
+        exp_f = " AND (f.expires_at IS NULL OR f.expires_at='' OR f.expires_at > ?)"
+        exp_b = " AND (expires_at IS NULL OR expires_at='' OR expires_at > ?)"
+        epar_f = epar_b = (now,)
     fts_hits = vec_hits = 0
     con = _conn()
     try:
@@ -1125,14 +1262,14 @@ async def _recall_run(
             cur = con.execute(
                 "SELECT f.*, bm25(facts_fts) AS score FROM facts_fts "
                 "JOIN facts f ON f.id=facts_fts.rowid "
-                "WHERE facts_fts MATCH ?" + skip_f + valid_f + " ORDER BY score LIMIT ?",
-                (match, *vpar_f, limit * 3),
+                "WHERE facts_fts MATCH ?" + skip_f + valid_f + exp_f + " ORDER BY score LIMIT ?",
+                (match, *vpar_f, *epar_f, limit * 3),
             )
         else:
             cur = con.execute(
-                "SELECT * FROM facts WHERE 1=1" + skip_b + valid_b +
+                "SELECT * FROM facts WHERE 1=1" + skip_b + valid_b + exp_b +
                 " ORDER BY pinned DESC, updated_at DESC LIMIT ?",
-                (*vpar_b, limit * 3),
+                (*vpar_b, *epar_b, limit * 3),
             )
         for rank, r in enumerate(cur):
             merged[r["id"]] = [dict(r), fts_w / (60 + rank)]
@@ -1166,7 +1303,8 @@ async def _recall_run(
                     try:
                         fr = con.execute("SELECT * FROM facts WHERE id=?", (fid,)).fetchone()
                         if fr and (show_traces or fr["kind"] not in TRACE_KINDS) \
-                                and _valid_now(fr, as_of, include_superseded):
+                                and _valid_now(fr, as_of, include_superseded,
+                                               include_expired, now):
                             merged[fid] = [dict(fr), vec_w / (60 + rank)]
                     finally:
                         con.close()
@@ -1224,6 +1362,19 @@ async def _recall_run(
                 "pinned": bool(fact["pinned"]),
                 "priority": fact.get("priority", PRIORITY_DEFAULT),
                 "score": round(_score((fact, rrf)), 5),
+                # Окна жизни в выдаче. valid_from/invalid_at закрывают вопрос
+                # «когда это было правдой», expires_at — «до когда», а
+                # duplicate_count показывает, сколько раз одно и то же
+                # утверждение приезжало повторно (для будущего heat/decay).
+                "valid_from": fact.get("valid_from") or "",
+                "invalid_at": fact.get("invalid_at") or "",
+                "expires_at": fact.get("expires_at") or "",
+                "review_after": fact.get("review_after") or "",
+                "stale": bool(fact.get("review_after")
+                              and fact.get("review_after") <= now),
+                "duplicate_count": fact.get("duplicate_count") or 0,
+                "revision_count": fact.get("revision_count") or 0,
+                "superseded_by": fact.get("superseded_by"),
             }
         )
         lines.append("- " + line)
@@ -1291,13 +1442,15 @@ async def recall(
     traces: bool = Query(False),
     as_of: str = Query("", max_length=40),
     include_superseded: bool = Query(False),
+    include_expired: bool = Query(False),
 ):
     return await _recall_run(q=q, limit=limit, budget=budget, max_chars=max_chars,
                              per_topic=per_topic, dedup=dedup, fts_w=fts_w, vec_w=vec_w,
                              recency_w=recency_w, recency_days=recency_days,
                              rerank=rerank, rerank_n=rerank_n, chat_w=chat_w,
                              traces=traces, as_of=as_of,
-                             include_superseded=include_superseded)
+                             include_superseded=include_superseded,
+                             include_expired=include_expired)
 
 
 # --- auto-recall для shell-хуков ------------------------------------------------
