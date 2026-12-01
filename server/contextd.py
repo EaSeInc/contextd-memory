@@ -301,6 +301,31 @@ ENT_W = float(os.environ.get("CONTEXTD_ENT_W", "0.8"))
 # только в /health; в канале — жёсткое число, чтобы SQL был одним запросом.
 ENT_MAX_DF = int(os.environ.get("CONTEXTD_ENT_MAX_DF", "92"))
 
+# --- temporal ---
+# Свежесть — надбавка внутри взвешенного RRF, а не четвёртый список каналов.
+# TEMPORAL_W — доля лучшего совпадения: 0.03 значит, что самая старая запись
+# может отстать от самой новой на 3 % base, то есть ~2,3 позиции векторного
+# ранга. Нормировка на max_rrf обязательна: сырые веса каналов берутся из env,
+# и правка CONTEXTD_FTS_W молча меняла бы силу свежести.
+TEMPORAL_W = float(os.environ.get("CONTEXTD_TEMPORAL_W", "0.03"))
+TEMPORAL_BUCKET = 0.05         # шаг по (1 - exp(-age/tau)); 20 бакетов = весь диапазон
+TEMPORAL_BUCKETS = 20
+# tau = TTL/2: к моменту истечения срока запись стоит внизу временной шкалы.
+# У fact/constraint TTL нет — стареют в 10 раз медленнее, но не вечно.
+TEMPORAL_TAU_BY_KIND = {
+    "constraint": 3650, "fact": 3650,
+    "settings": 90, "config": 45, "preference": 45,
+    "decision": 90, "discovery": 90, "pattern": 90,
+    "architecture": 182, "bugfix": 182, "policy": 182,
+    "code": 90, "skill": 90, "chat": 90,
+}
+TEMPORAL_TAU_DEFAULT = 90
+
+# Пул кандидатов. При limit=8 старый множитель давал 24 строки FTS и 16
+# вектора — recall@10 упирался в размер пула, а не в качество матча. Нижняя
+# граница 200 стоит на замере: дешёвый SQL, а RRF всё равно сожмёт лишнее.
+POOL_MIN = int(os.environ.get("CONTEXTD_POOL_MIN", "200"))
+
 # --- сущности факта: регулярки, без моделей и зависимостей ----------------------
 # Порядок применения важен: длинные span'ы (ip:port, ip, пути, кавычки)
 # вырезаются маской, иначе код внутри пути (C:\Users\boot8\...) распадается
@@ -454,14 +479,45 @@ def _age_days(fact: dict) -> float:
         return 0.0
 
 
+def _temporal_ts(fact: dict) -> float:
+    """Свежесть записи в нормированных единицах: 1.00 новая → 0.05 самая старая.
+
+    Возраст считается от `valid_from` (когда это стало правдой), а не от
+    `updated_at`: последний сдвигается от /pin и от повторного приезда той же
+    записи, то есть означает «последнее касание». Битые даты считаем новыми.
+
+    Бакеты по 0.05, а не непрерывная функция: разница «на час свежее» не должна
+    двигать выдачу. Шаг бакета = 0.15 % base = 0.12 позиции ранга.
+    """
+    ts = fact.get("valid_from") or fact.get("created_at") or ""
+    try:
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age = max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 86400.0)
+    except Exception:
+        age = 0.0
+    tau = TEMPORAL_TAU_BY_KIND.get(str(fact.get("kind") or ""), TEMPORAL_TAU_DEFAULT)
+    s = math.exp(-age / max(1.0, float(tau)))
+    bucket = min(TEMPORAL_BUCKETS - 1, int((1.0 - s) / TEMPORAL_BUCKET))
+    # Округление обязательно: 1.0 - 0.05*19 = 0.050000000000000044, и тест на
+    # «нижнюю границу 0.05» падал бы на float, а не на логике.
+    return round(1.0 - TEMPORAL_BUCKET * bucket, 2)
+
+
 def _final_score(pair: tuple[dict, float], recency_w: float | None = None,
-                 days: float | None = None, chat_w: float = 1.0) -> float:
+                 days: float | None = None, chat_w: float = 1.0,
+                 temporal_w: float = 0.0, max_rrf: float = 0.0) -> float:
     """RRF, взвешенный приоритетом. Вес 0.5–1.5, чтобы важное всплывало,
     но не переворачивало релевантность.
 
     Свежесть — множитель до 1+recency_w с экспоненциальным спадом: запись
     недельной давности получает почти полный буст, месячной — около трети.
     По умолчанию выключена (recency_w=0), включается параметром recall.
+
+    temporal_w — надбавка внутри скобки, приоритет снаружи: свежий `chat`
+    не обгонит старый `constraint`. Масштаб score не меняется (см. ниже),
+    поэтому порог min_score в хуке продолжает работать как раньше.
     """
     fact, rrf = pair
     prio = fact.get("priority")
@@ -474,6 +530,12 @@ def _final_score(pair: tuple[dict, float], recency_w: float | None = None,
     if w > 0:
         hl = RECENCY_DAYS if days is None else days
         weight *= 1.0 + w * math.exp(-_age_days(fact) / max(1.0, hl))
+    if temporal_w > 0 and max_rrf > 0:
+        # Спека требует base = rrf/max_rrf и final = w*(base + TW*ts). Умножать
+        # score на 1/max_rrf нельзя: min_score=0.015 в хуке и все пороги выдачи
+        # заданы в сырых единицах RRF. Поэтому надбавка переводится обратно в
+        # сырые: TW*max_rrf*ts — те же 3 % от лучшего совпадения, тот же порядок.
+        rrf = rrf + temporal_w * max_rrf * _temporal_ts(fact)
     return rrf * weight
 
 
@@ -1427,6 +1489,7 @@ async def _recall_run(
     fts_w: float = FTS_W,
     vec_w: float = VEC_W,
     ent_w: float = ENT_W,
+    temporal_w: float = TEMPORAL_W,
     recency_w: float = RECENCY_W,
     recency_days: float = RECENCY_DAYS,
     rerank: bool = False,
@@ -1500,13 +1563,13 @@ async def _recall_run(
                 "SELECT f.*, bm25(facts_fts) AS score FROM facts_fts "
                 "JOIN facts f ON f.id=facts_fts.rowid "
                 "WHERE facts_fts MATCH ?" + skip_f + valid_f + exp_f + " ORDER BY score LIMIT ?",
-                (match, *vpar_f, *epar_f, limit * 3),
+                (match, *vpar_f, *epar_f, max(limit * 3, POOL_MIN)),
             )
         else:
             cur = con.execute(
                 "SELECT * FROM facts WHERE 1=1" + skip_b + valid_b + exp_b +
                 " ORDER BY pinned DESC, updated_at DESC LIMIT ?",
-                (*vpar_b, *epar_b, limit * 3),
+                (*vpar_b, *epar_b, max(limit * 3, POOL_MIN)),
             )
         for rank, r in enumerate(cur):
             merged[r["id"]] = [dict(r), fts_w / (60 + rank)]
@@ -1517,14 +1580,14 @@ async def _recall_run(
     if q.strip():
         vec = await _embed(q)
         if vec is not None:
-            hits = _q_search(vec, limit * 2) if _q_ready else []
+            hits = _q_search(vec, max(limit * 2, POOL_MIN)) if _q_ready else []
             if not hits and _vec_ready:
                 con = _conn()
                 try:
                     cur = con.execute(
                         "SELECT fact_id, distance FROM fact_vec "
                         "WHERE embedding MATCH ? AND k = ? ORDER BY distance",
-                        (struct.pack(f"{len(vec)}f", *vec), limit * 2),
+                        (struct.pack(f"{len(vec)}f", *vec), max(limit * 2, POOL_MIN)),
                     )
                     hits = [(int(r["fact_id"]), 1.0 - float(r["distance"])) for r in cur]
                 except Exception as exc:
@@ -1564,9 +1627,12 @@ async def _recall_run(
         finally:
             con.close()
 
+    max_rrf = max((rrf for _, rrf in merged.values()), default=0.0)
+
     def _score(pair):
         return _final_score(pair, recency_w=recency_w, days=recency_days,
-                            chat_w=chat_w)
+                            chat_w=chat_w, temporal_w=temporal_w,
+                            max_rrf=max_rrf)
 
     ordered = sorted(merged.values(), key=lambda x: -_score(x))
 
@@ -1634,6 +1700,10 @@ async def _recall_run(
                 # точное совпадение идентификатора. Хуку это нужно, чтобы
                 # пропустить такой хит мимо порога min_score.
                 "ent": 1 if fact["id"] in ent_map else 0,
+                # ts — сила свежести по бакетам: 1.00 новая, 0.05 самая старая.
+                # Видно в выдаче, поэтому проверяется тестом без знания состава
+                # пула кандидатов.
+                "temporal": round(_temporal_ts(fact), 2),
             }
         )
         lines.append("- " + line)
@@ -1694,6 +1764,7 @@ async def recall(
     fts_w: float = Query(0.3, ge=0.0, le=5.0),
     vec_w: float = Query(1.0, ge=0.0, le=5.0),
     ent_w: float = Query(0.8, ge=0.0, le=5.0),
+    temporal_w: float = Query(TEMPORAL_W, ge=0.0, le=0.08),
     recency_w: float = Query(0.0, ge=0.0, le=2.0),
     recency_days: float = Query(14.0, ge=1.0, le=365.0),
     rerank: bool = Query(False),
@@ -1707,6 +1778,7 @@ async def recall(
     return await _recall_run(q=q, limit=limit, budget=budget, max_chars=max_chars,
                              per_topic=per_topic, dedup=dedup, fts_w=fts_w, vec_w=vec_w,
                              ent_w=ent_w,
+                             temporal_w=temporal_w,
                              recency_w=recency_w, recency_days=recency_days,
                              rerank=rerank, rerank_n=rerank_n, chat_w=chat_w,
                              traces=traces, as_of=as_of,
