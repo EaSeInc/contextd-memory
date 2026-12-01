@@ -326,6 +326,45 @@ TEMPORAL_TAU_DEFAULT = 90
 # граница 200 стоит на замере: дешёвый SQL, а RRF всё равно сожмёт лишнее.
 POOL_MIN = int(os.environ.get("CONTEXTD_POOL_MIN", "200"))
 
+# --- слои выдачи L0–L3 ---
+# Кэп слоя ограничивает токены, а не записи: тема чата не должна вытеснять
+# правила только потому, что её в базе 25 %.
+LAYER_ORDER = ("L0", "L1", "L2", "L3")
+LAYER_SHARE = {"L0": 0.3375, "L1": 0.4125, "L2": 0.175, "L3": 0.075}
+LAYER_MIN = {"L0": 90, "L1": 80, "L2": 0, "L3": 0}
+LAYER_CHARS = {"L0": 250, "L1": 220, "L2": 180, "L3": 120}
+# Три ограничения одной темы — это разные правила, а не дубли; decision в одной
+# теме бывает до 27, поэтому 3, а не больше.
+LAYER_PER_TOPIC = {"L0": 3}
+LAYER_FRESH_DAYS = 14.0
+
+
+def _layer_caps(budget: int, has_l3: bool = True) -> dict[str, int]:
+    """Бюджет по слоям с перетоком долей отключённых слоёв в L1.
+
+    Правила из §2.3: на 800 работают все четыре; на 240–600 L3 отключён и его
+    доля уходит в L1 (рабочая память важнее архива); ниже 240 остаются L0/L1,
+    L2 и L3 вливаются в L1. Пустой L3 отдаёт свои 60 в L1 всегда.
+    """
+    caps = {L: max(LAYER_MIN[L], int(round(budget * LAYER_SHARE[L])))
+            for L in LAYER_ORDER}
+    if budget < 240:
+        caps["L1"] += caps["L2"] + caps["L3"]
+        caps["L2"] = caps["L3"] = 0
+    elif budget < 600:
+        caps["L1"] += caps["L3"]
+        caps["L3"] = 0
+    if not has_l3:
+        caps["L1"] += caps["L3"]
+        caps["L3"] = 0
+    # Минимумы L0/L1 могут не влезть в маленький бюджет (90+133 при 200).
+    # Режем L1, а не L0: правила важнее рабочей памяти, но ниже своего
+    # минимума L1 не опускается — тогда бюджет честно переполнен, и это видно.
+    over = sum(caps.values()) - budget
+    if over > 0:
+        caps["L1"] = max(LAYER_MIN["L1"], caps["L1"] - over)
+    return caps
+
 # --- сущности факта: регулярки, без моделей и зависимостей ----------------------
 # Порядок применения важен: длинные span'ы (ip:port, ip, пути, кавычки)
 # вырезаются маской, иначе код внутри пути (C:\Users\boot8\...) распадается
@@ -1642,47 +1681,92 @@ async def _recall_run(
         if scores:
             order = sorted(range(len(head)), key=lambda i: -scores[i])
             ordered = [head[i] for i in order] + ordered[len(head):]
+    # --- слои: роль записи в ответе, а не возрастная корзина -------------------
+    # Бюджет 800 делится 270/330/140/60. Смысл в том, что cluster `chat` — это
+    # 25 % базы, и без кэпа он вытесняет правила и рабочую память просто потому,
+    # что его больше. Невыбранный остаток течёт вниз: у кого нет кандидатов, тот
+    # отдаёт свой кэп следующему.
+    def _classify(fact) -> str:
+        exp = fact.get("expires_at") or ""
+        if include_expired and exp and exp <= now:
+            return "L3"
+        ra = fact.get("review_after") or ""
+        vf = fact.get("valid_from") or ""
+        if ra and vf:
+            # Ревизия просрочена на весь свой интервал: (ra - vf) уже прошёл.
+            try:
+                d_ra = datetime.fromisoformat(str(ra).replace("Z", "+00:00"))
+                d_vf = datetime.fromisoformat(str(vf).replace("Z", "+00:00"))
+                if d_ra.tzinfo is None:
+                    d_ra = d_ra.replace(tzinfo=timezone.utc)
+                if d_vf.tzinfo is None:
+                    d_vf = d_vf.replace(tzinfo=timezone.utc)
+                if d_ra + (d_ra - d_vf) < datetime.now(timezone.utc):
+                    return "L3"
+            except Exception:
+                pass
+        if bool(fact["pinned"]) or str(fact["kind"]) in ("constraint", "decision"):
+            return "L0"
+        if _age_days(fact) <= LAYER_FRESH_DAYS or int(fact.get("hits") or 0) > 0:
+            return "L1"
+        return "L2"
+
+    buckets: dict[str, list] = {L: [] for L in LAYER_ORDER}
+    seen_stems: list[set] = []
+    dropped_dup = 0
+    # Дедуп до слоёв, а не внутри выдачи: один и тот же факт иначе попадает в L0
+    # как decision и в L1 как solidified, и Jaccard их не увидит.
+    for fact, rrf in ordered:
+        st = _stems(fact["text"])
+        if dedup and st:
+            if any(len(st & prev) / max(1, len(st | prev)) >= 0.72 for prev in seen_stems):
+                dropped_dup += 1
+                continue
+            seen_stems.append(st)
+        buckets[_classify(fact)].append((fact, rrf))
+
+    caps = _layer_caps(budget, has_l3=any(buckets["L3"]))
     items, lines, used = [], [], 0
     per_topic_count: dict[str, int] = {}
-    seen_stems: list[set] = []
-    dropped_dup = dropped_topic = 0
+    dropped_topic = 0
+    layer_info: dict[str, dict] = {}
 
-    def _try_add(fact, rrf, respect_topic: bool) -> bool:
-        nonlocal used, dropped_dup, dropped_topic
+    def _add(fact, rrf, layer: str, cap: int) -> bool:
+        nonlocal used, dropped_topic
         if len(items) >= limit:
             return False
         topic = fact["topic"]
-        if respect_topic and per_topic_count.get(topic, 0) >= per_topic:
+        pt = LAYER_PER_TOPIC.get(layer, per_topic)
+        if per_topic_count.get(topic, 0) >= pt:
             dropped_topic += 1
             return False
-        st = _stems(fact["text"])
-        if dedup and st:
-            for prev in seen_stems:
-                union = len(st | prev)
-                if union and len(st & prev) / union >= 0.72:
-                    dropped_dup += 1
-                    return False
-        text = _shorten(fact["text"], max_chars)
+        chars = min(max_chars, LAYER_CHARS[layer])
+        text = _shorten(fact["text"], chars)
         line = f"[{topic}/{fact['kind']}] {text}"
         if fact["tags"]:
             line += "  #" + " #".join(fact["tags"].split())
         cost = _tokens(line)
-        if used + cost > budget and items:
+        if used + cost > cap or (used + cost > budget and items):
             return False
         used += cost
         per_topic_count[topic] = per_topic_count.get(topic, 0) + 1
-        seen_stems.append(st)
         items.append(
             {
                 "id": fact["id"],
                 "topic": topic,
                 "kind": fact["kind"],
                 "text": text,
+                # cropped остаётся булевым «текст короче исходного» — старые
+                # потребители читают его как раньше; crop_limit говорит, по
+                # какой границе резали, потому что она теперь разная по слоям.
                 "cropped": len(text) < len(fact["text"] or ""),
+                "crop_limit": chars,
                 "tags": fact["tags"],
                 "pinned": bool(fact["pinned"]),
                 "priority": fact.get("priority", PRIORITY_DEFAULT),
                 "score": round(_score((fact, rrf)), 5),
+                "layer": layer,
+                "age_days": round(_age_days(fact), 1),
                 # Окна жизни в выдаче. valid_from/invalid_at закрывают вопрос
                 # «когда это было правдой», expires_at — «до когда», а
                 # duplicate_count показывает, сколько раз одно и то же
@@ -1709,17 +1793,32 @@ async def _recall_run(
         lines.append("- " + line)
         return True
 
-    for fact, rrf in ordered:
-        if len(items) >= limit:
-            break
-        _try_add(fact, rrf, True)
-    if len(items) < limit:
-        for fact, rrf in ordered:
+    residual = 0
+    for layer in LAYER_ORDER:
+        cap = caps[layer] + residual
+        before = len(items)
+        before_tok = used
+        for fact, rrf in buckets[layer]:
             if len(items) >= limit:
                 break
-            if fact["id"] in {i["id"] for i in items}:
-                continue
-            _try_add(fact, rrf, False)
+            _add(fact, rrf, layer, cap)
+        # Переток вниз по одному шагу: у слоя нет кандидатов — весь кэп уходит
+        # дальше, слой упёрся в лимит выдачи — остаток тоже не должен пропасть.
+        residual = max(0, cap - (used - before_tok))
+        layer_info[layer] = {"cap": cap, "used": len(items) - before}
+
+    if len(items) < limit:
+        # Добор: снимаем лимит темы, но порядок остаётся по слоям, иначе
+        # доборщик первым делом зальёт ответ кусками одного разговора.
+        have = {i["id"] for i in items}
+        for layer in LAYER_ORDER:
+            for fact, rrf in buckets[layer]:
+                if len(items) >= limit:
+                    break
+                if fact["id"] in have:
+                    continue
+                if _add(fact, rrf, layer, budget):
+                    have.add(fact["id"])
 
     if track_hits and items:
         # hits — единственный сигнал «этот факт реально пригодился». Без него
@@ -1750,6 +1849,9 @@ async def _recall_run(
         "reason": ("empty_query" if not q.strip()
                    else ("ok" if (fts_hits or vec_hits or ent_map) else "no_channel_hit")),
         "channels": {"fts": fts_hits, "vector": vec_hits, "entity": len(ent_map)},
+        # Сколько слою досталось бюджета и сколько записей он занял. `used: 0` при
+        # непустом cap — это не пустой слой, а «упёрлись в limit раньше».
+        "layers": layer_info,
     }
 
 
