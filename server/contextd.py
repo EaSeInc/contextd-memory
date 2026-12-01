@@ -40,6 +40,17 @@ _lock = threading.Lock()
 _wake = None
 _vec_ready = False
 _q_ready = False
+_vec_error = ""
+_metrics: dict[str, int] = {}
+
+
+def _bump(name: str, n: int = 1) -> None:
+    """Счётчик тихих отказов: пропущенный вектор, упавший эмбеддинг, рерэнк.
+
+    Без него «векторный поиск не работает» не отличить от «векторов нет»:
+    обе ситуации выглядели как пустая выдача.
+    """
+    _metrics[name] = _metrics.get(name, 0) + n
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS facts(
@@ -115,9 +126,17 @@ def _conn() -> sqlite3.Connection:
     try:
         import sqlite_vec
 
-        sqlite_vec.load(con)
-    except Exception:
-        pass
+        # CPython по умолчанию запрещает загрузку расширений: без этого
+        # sqlite_vec.load() падает с "not authorized", а try/except ниже
+        # превращал это в тихую работу без векторов.
+        con.enable_load_extension(True)
+        try:
+            sqlite_vec.load(con)
+        finally:
+            con.enable_load_extension(False)
+    except Exception as exc:
+        global _vec_error
+        _vec_error = f"{type(exc).__name__}: {exc}"
     return con
 
 
@@ -316,6 +335,18 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.commit()
         print(f"contextd: миграция — ключи для {missing} фактов", flush=True)
     con.execute("UPDATE facts SET priority=? WHERE pinned=1 AND priority<?", (PRIORITY_MAX, PRIORITY_MAX))
+    # Сироты векторов: /forget и /dedupe удаляли их по несуществующей колонке
+    # rowid, ошибка глоталась — в базе оставались векторы удалённых фактов.
+    try:
+        orphan_vec = con.execute(
+            "SELECT count(*) FROM fact_vec WHERE fact_id NOT IN (SELECT id FROM facts)"
+        ).fetchone()[0]
+        if orphan_vec:
+            con.execute("DELETE FROM fact_vec WHERE fact_id NOT IN (SELECT id FROM facts)")
+            con.commit()
+            print(f"contextd: миграция — убрано {orphan_vec} сиротских векторов", flush=True)
+    except sqlite3.Error:
+        pass  # vec расширение не загрузилось — таблицы нет
     orphan = con.execute(
         "SELECT count(*) FROM fact_keys WHERE fact_id NOT IN (SELECT id FROM facts)"
     ).fetchone()[0]
@@ -326,7 +357,7 @@ def _migrate(con: sqlite3.Connection) -> None:
 
 
 def init_db() -> None:
-    global _vec_ready, _q_ready
+    global _vec_ready, _q_ready, _vec_error
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     con = _conn()
     con.executescript(SCHEMA)
@@ -334,14 +365,19 @@ def init_db() -> None:
     try:
         import sqlite_vec
 
-        sqlite_vec.load(con)
+        con.enable_load_extension(True)
+        try:
+            sqlite_vec.load(con)
+        finally:
+            con.enable_load_extension(False)
         con.execute(
             "CREATE VIRTUAL TABLE IF NOT EXISTS fact_vec USING vec0("
             f"fact_id INTEGER PRIMARY KEY, embedding float[{EMBED_DIM}])"
         )
         _vec_ready = True
     except Exception as exc:
-        print(f"contextd: sqlite-vec disabled ({exc})", flush=True)
+        _vec_error = f"{type(exc).__name__}: {exc}"
+        print(f"contextd: sqlite-vec disabled ({_vec_error})", flush=True)
     con.commit()
     con.close()
     _q_ready = _ensure_qdrant()
@@ -373,17 +409,35 @@ def _shorten(text: str, limit: int) -> str:
 
 
 def _fts_match(q: str) -> str:
-    toks = _WORD.findall(q)[:12]
-    return " OR ".join('"' + t.replace('"', '""') + '"' for t in toks)
+    """OR по словам с префиксным совпадением.
+
+    Без `*` FTS5 различает словоформы: «сопла» не находило «сопло», и промах
+    выглядел как «в памяти ничего нет». Для каждого токена берём сам токен и
+    усечённую основу — обе с префиксом, FTS5 добирает падежи и окончания.
+    """
+    terms: list[str] = []
+    for t in _WORD.findall(q)[:12]:
+        esc = t.replace('"', '""')
+        terms.append(f'"{esc}"*')
+        if len(t) >= 6:
+            terms.append(f'"{t[:-2].replace(chr(34), chr(34) * 2)}"*')
+        elif len(t) == 5:
+            terms.append(f'"{t[:-1].replace(chr(34), chr(34) * 2)}"*')
+    return " OR ".join(terms)
 
 
 async def _embed(text: str):
     if not EMBED_URL:
         return None
-    async with httpx.AsyncClient(timeout=30) as client:
-        r = await client.post(EMBED_URL, json={"model": EMBED_MODEL, "input": text})
-        r.raise_for_status()
-        return r.json()["data"][0]["embedding"]
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            r = await client.post(EMBED_URL, json={"model": EMBED_MODEL, "input": text})
+            r.raise_for_status()
+            return r.json()["data"][0]["embedding"]
+    except Exception as exc:
+        _bump("embed_fail")
+        print(f"contextd: embed failed ({type(exc).__name__}: {exc})", flush=True)
+        return None
 
 
 EMBED_MANY = int(os.environ.get("CONTEXTD_EMBED_MANY", "16"))
@@ -518,6 +572,7 @@ def _store_vector(fid: int, vec: list[float], payload: dict | None = None) -> No
         _q_upsert(fid, vec, payload or {})
         return
     if not _vec_ready:
+        _bump("vec_skipped")
         return
     con = _conn()
     try:
@@ -756,6 +811,18 @@ async def health():
                 qpoints = r.json().get("result", {}).get("points_count")
         except Exception:
             qpoints = None
+    vec_rows = vec_orphans = None
+    if _vec_ready:
+        con = _conn()
+        try:
+            vec_rows = con.execute("SELECT count(*) c FROM fact_vec").fetchone()["c"]
+            vec_orphans = con.execute(
+                "SELECT count(*) c FROM fact_vec WHERE fact_id NOT IN (SELECT id FROM facts)"
+            ).fetchone()["c"]
+        except sqlite3.Error:
+            pass
+        finally:
+            con.close()
     return {
         "ok": True,
         "facts": facts,
@@ -764,6 +831,10 @@ async def health():
         "qdrant": _q_ready,
         "qdrant_points": qpoints,
         "sqlite_vec": _vec_ready,
+        "vec_error": _vec_error,
+        "vec_rows": vec_rows,
+        "vec_orphans": vec_orphans,
+        "metrics": dict(_metrics),
         "db": DB_PATH,
     }
 
@@ -956,9 +1027,13 @@ async def ingest_stats():
 async def reindex(limit: int = Query(100000, ge=1, le=1000000)):
     con = _conn()
     try:
-        rows = [dict(r) for r in con.execute(
-            "SELECT * FROM facts ORDER BY id LIMIT ?", (limit,)
-        )]
+        # Повторный /reindex раньше переэмбеддил всю базу с нуля (0,3 с на
+        # факт). Теперь при sqlite-vec берём только то, у чего вектора нет.
+        missing_only = _vec_ready and not _q_ready
+        sql = ("SELECT * FROM facts WHERE id NOT IN (SELECT fact_id FROM fact_vec) "
+               "ORDER BY id LIMIT ?" if missing_only
+               else "SELECT * FROM facts ORDER BY id LIMIT ?")
+        rows = [dict(r) for r in con.execute(sql, (limit,))]
     finally:
         con.close()
     done = 0
@@ -1042,6 +1117,7 @@ async def _recall_run(
     else:
         valid_f = " AND f.invalid_at IS NULL"
         valid_b = " AND invalid_at IS NULL"
+    fts_hits = vec_hits = 0
     con = _conn()
     try:
         match = _fts_match(q)
@@ -1060,6 +1136,7 @@ async def _recall_run(
             )
         for rank, r in enumerate(cur):
             merged[r["id"]] = [dict(r), fts_w / (60 + rank)]
+        fts_hits = len(merged)
     finally:
         con.close()
 
@@ -1080,6 +1157,7 @@ async def _recall_run(
                     print(f"contextd: vector search failed ({exc})", flush=True)
                 finally:
                     con.close()
+            vec_hits = len(hits)
             for rank, (fid, _score) in enumerate(hits):
                 if fid in merged:
                     merged[fid][1] += vec_w / (60 + rank)
@@ -1186,6 +1264,12 @@ async def _recall_run(
                     "cands": len(ordered)},
         "vectors": bool(EMBED_URL and (_q_ready or _vec_ready)),
         "as_of": as_of or "",
+        # Честный промах: пустой запрос — это «дай свежее», непустой без
+        # попаданий ни в одном канале — «не найдено», а не «вот что попало».
+        "matched": (not q.strip()) or bool(fts_hits or vec_hits),
+        "reason": ("empty_query" if not q.strip()
+                   else ("ok" if (fts_hits or vec_hits) else "no_channel_hit")),
+        "channels": {"fts": fts_hits, "vector": vec_hits},
     }
 
 
@@ -1374,7 +1458,8 @@ async def forget(id: int | None = None, topic: str | None = None):
             con.commit()
             for fid in ids:
                 try:
-                    con.execute("DELETE FROM fact_vec WHERE rowid=?", (fid,))
+                    # В vec0 нет колонки rowid — только объявленный PRIMARY KEY.
+                    con.execute("DELETE FROM fact_vec WHERE fact_id=?", (fid,))
                 except Exception:
                     pass
                 try:
@@ -1439,7 +1524,7 @@ def dedupe(apply: bool = Query(False), garbage: bool = Query(True),
                 con.execute(f"DELETE FROM facts WHERE id IN ({ph})", part)
                 con.execute(f"DELETE FROM fact_keys WHERE fact_id IN ({ph})", part)
                 try:
-                    con.execute(f"DELETE FROM fact_vec WHERE rowid IN ({ph})", part)
+                    con.execute(f"DELETE FROM fact_vec WHERE fact_id IN ({ph})", part)
                 except Exception:
                     pass
                 con.commit()
