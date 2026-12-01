@@ -1,0 +1,882 @@
+[
+ {
+  "q": "как обстоит дело с IPv4 и IPv6",
+  "needle": "vps-9aa4b36a"
+ },
+ {
+  "q": "какие детали важны про Qwen3.5-4B и q8_0",
+  "needle": "190-280"
+ },
+ {
+  "q": "что было решено по i3-4170T и Эмбеддер",
+  "needle": "4500"
+ },
+ {
+  "q": "какие детали важны про NUT_DEPTH и HUB_H",
+  "needle": "0.001-0.019"
+ },
+ {
+  "q": "напомни, что писали про Manager и Package",
+  "needle": "usage_limit_gb"
+ },
+ {
+  "q": "что известно про updated и superseded",
+  "needle": "бэкфиллом"
+ },
+ {
+  "q": "что важно знать про stl-reverse-modeling и библиотеки",
+  "needle": "фасками"
+ },
+ {
+  "q": "как обстоит дело с 150.237.78.125:22 и AS216475",
+  "needle": "52:54:00:3d:d3:3c"
+ },
+ {
+  "q": "какие детали важны про Windows и CDP-движок",
+  "needle": "v0.2.7"
+ },
+ {
+  "q": "какие детали важны про Проверка",
+  "needle": "mcp-обёртки"
+ },
+ {
+  "q": "что было решено по fast и stl-reverse-modeling",
+  "needle": "дуга"
+ },
+ {
+  "q": "что важно знать про 2h19m и AD5X",
+  "needle": "obj_1_"
+ },
+ {
+  "q": "какие детали важны про rpxy-l4 и hysteria2",
+  "needle": "salamander"
+ },
+ {
+  "q": "напомни, что писали про process-пресет и slow_down_layer_time",
+  "needle": "pa-башни"
+ },
+ {
+  "q": "как обстоит дело с WebDAV и Nextcloud",
+  "needle": "windows-машина"
+ },
+ {
+  "q": "что известно про ens3 и fe80",
+  "needle": "disable_ipv6"
+ },
+ {
+  "q": "какие детали важны про docker и srv-ai",
+  "needle": "rustdesk-сервер"
+ },
+ {
+  "q": "какие детали важны про Generic и OrcaSlicer",
+  "needle": "0.038"
+ },
+ {
+  "q": "что известно про AD5X и 0.30mm",
+  "needle": "pa_speed"
+ },
+ {
+  "q": "напомни, что писали про Generic и pressure",
+  "needle": "probe_v26"
+ },
+ {
+  "q": "как обстоит дело с contextd и srv-ai",
+  "needle": "4275"
+ },
+ {
+  "q": "что важно знать про Re:Impact и 34d977",
+  "needle": "live-версия"
+ },
+ {
+  "q": "как обстоит дело с phncdn.com и xv-ru.com",
+  "needle": "vide365.com"
+ },
+ {
+  "q": "что важно знать про SET_VELOCITY_LIMIT и ACCEL",
+  "needle": "5322"
+ },
+ {
+  "q": "какие детали важны про AGENTS.md и AI-AGENTS.md",
+  "needle": "продублировано"
+ },
+ {
+  "q": "что важно знать про Flashforge и AD5X",
+  "needle": "пресетом"
+ },
+ {
+  "q": "какие детали важны про AD5X и top_surface_line_width",
+  "needle": "наплыва"
+ },
+ {
+  "q": "напомни, что писали про Hiddify и gosuslugi.ru",
+  "needle": "ru-трафик"
+ },
+ {
+  "q": "что важно знать про скорость и одновременно",
+  "needle": "отвечала"
+ },
+ {
+  "q": "что было решено по pre-lan-20261112 и dns-server",
+  "needle": "lan-транзита"
+ },
+ {
+  "q": "как обстоит дело с Hiddify и Reality",
+  "needle": "публичном"
+ },
+ {
+  "q": "как обстоит дело с PETG и Катушка",
+  "needle": "1.77-1.89"
+ },
+ {
+  "q": "что известно про bind-interfaces и MikroTik",
+  "needle": "проводу"
+ },
+ {
+  "q": "что было решено по Cf-Mitigated и challenge",
+  "needle": "a5d2635a"
+ },
+ {
+  "q": "что написано в скиле google-workspace про raw_callback",
+  "needle": "pending_auth"
+ },
+ {
+  "q": "что в скиле manim-video сказано про final.mp4",
+  "needle": "scene1_introduction"
+ },
+ {
+  "q": "что написано в скиле hermes-agent про Discord",
+  "needle": "mcp_filesystem_read_file"
+ },
+ {
+  "q": "что написано в скиле maps про steps.append",
+  "needle": "step_num"
+ },
+ {
+  "q": "что известно про lowercase и hyphen-safe",
+  "needle": "hermes-home"
+ },
+ {
+  "q": "напомни, что писали про пересозданием и android-adb-debugging",
+  "needle": "разбирайся"
+ },
+ {
+  "q": "что написано в скиле local-inference-hardware про gpt-oss-20b",
+  "needle": "qwen3-30b-a3b"
+ },
+ {
+  "q": "что важно знать про UDP-релей и VPN-сервер",
+  "needle": "домашнему"
+ },
+ {
+  "q": "как обстоит дело с cpuinfo и android-adb-debugging",
+  "needle": "toybox"
+ },
+ {
+  "q": "что важно знать про python3 и START_PRINT",
+  "needle": "офсету"
+ },
+ {
+  "q": "что написано в скиле vps-server-access про urllib.requ",
+  "needle": "бессмысленны"
+ },
+ {
+  "q": "что известно про web-access-diagnostics и location.href",
+  "needle": "формулировке"
+ },
+ {
+  "q": "что было решено по 163k и refit",
+  "needle": "b-сплайн"
+ },
+ {
+  "q": "как обстоит дело с Remote и raw.githubuserconte",
+  "needle": "всплывает"
+ },
+ {
+  "q": "напомни, что писали про flanges и SolidCraft",
+  "needle": "unfold"
+ },
+ {
+  "q": "что было решено по Modeling и FreeCAD",
+  "needle": "tubes"
+ },
+ {
+  "q": "что написано в скиле ascii-video про u00d7",
+  "needle": "u00b1"
+ },
+ {
+  "q": "что важно знать про state.json и PROPFIND",
+  "needle": "nc_roots"
+ },
+ {
+  "q": "что известно про utf-8 и xlsx_recalc.py",
+  "needle": "absent-soffice"
+ },
+ {
+  "q": "что было решено по Toolset и Interactive",
+  "needle": "aiagent"
+ },
+ {
+  "q": "что написано в скиле parametric-cad-scripting про LOCALAPPDATA",
+  "needle": "build123d.__version__"
+ },
+ {
+  "q": "что важно знать про раздавлены и просвечивает",
+  "needle": "скребёт"
+ },
+ {
+  "q": "что написано в скиле fusion360-scripting про SketchArcs.split",
+  "needle": "sketcharcs.extend"
+ },
+ {
+  "q": "что написано в скиле llm-council про llm-council",
+  "needle": "предположения"
+ },
+ {
+  "q": "напомни, что писали про Distance-mapped и Tunnels",
+  "needle": "angle-mapped"
+ },
+ {
+  "q": "что в скиле reimpact-support-print сказано про Следствия",
+  "needle": "полосе"
+ },
+ {
+  "q": "как обстоит дело с 0.30mm и AD5X",
+  "needle": "0.6-сопле"
+ },
+ {
+  "q": "напомни, что писали про Infinity и p5js",
+  "needle": "brute-force"
+ },
+ {
+  "q": "что в скиле fusion360-scripting сказано про Samples",
+  "needle": "sketchcurves.sketcharcs"
+ },
+ {
+  "q": "что написано в скиле fusion360-scripting про MaterialLibraries",
+  "needle": "markingmenueventhandler"
+ },
+ {
+  "q": "напомни, что писали про Transformation и Substitute",
+  "needle": "scamper"
+ },
+ {
+  "q": "что написано в скиле youtube-content про YouTube",
+  "needle": "url_or_video_id"
+ },
+ {
+  "q": "что в скиле fdm-material-profile-manager сказано про printing",
+  "needle": "m221"
+ },
+ {
+  "q": "что в скиле ascii-video сказано про sh_block_glitch",
+  "needle": "glitch_bands"
+ },
+ {
+  "q": "что написано в скиле windows-host-config про IO-счётчики",
+  "needle": "serviceprofiles"
+ },
+ {
+  "q": "что написано в скиле solidcraft-checking про solid.shell",
+  "needle": "shelled_case"
+ },
+ {
+  "q": "что важно знать про geosite и xray-transit-tunnel",
+  "needle": "урезаны"
+ },
+ {
+  "q": "что в скиле fusion360-scripting сказано про FolderDialog",
+  "needle": "floatspinnercommandinput"
+ },
+ {
+  "q": "какие детали важны про Exception и formula_cells",
+  "needle": "shutil.copyfile"
+ },
+ {
+  "q": "что в скиле fdm-material-profile-manager сказано про Orca",
+  "needle": "пятью"
+ },
+ {
+  "q": "что написано в скиле parametric-cad-scripting про parametric-cad-scripting",
+  "needle": "покрутит"
+ },
+ {
+  "q": "напомни, что писали про Adapted и Attribution",
+  "needle": "conventions"
+ },
+ {
+  "q": "что важно знать про angular_tolerance и part.step",
+  "needle": "out_dir"
+ },
+ {
+  "q": "что написано в скиле vps-server-access про SELF-OK",
+  "needle": "эмоции"
+ },
+ {
+  "q": "что написано в скиле fusion360-scripting про MachineQu",
+  "needle": "machinepart"
+ },
+ {
+  "q": "какие детали важны про Проверка и github",
+  "needle": "заблокированном"
+ },
+ {
+  "q": "что важно знать про journalctl и download",
+  "needle": "llama.env"
+ },
+ {
+  "q": "что написано в скиле stl-reverse-modeling про 127.0.0.1:9131",
+  "needle": "рендер-превью"
+ },
+ {
+  "q": "напомни, что писали про External и Telegram",
+  "needle": "deliver-only"
+ },
+ {
+  "q": "что написано в скиле repo-licensing про Propagate",
+  "needle": "licensor"
+ },
+ {
+  "q": "что написано в скиле claude-design про design-system",
+  "needle": "html-макеты"
+ },
+ {
+  "q": "что было решено по Controller и Laravel",
+  "needle": "psr12"
+ },
+ {
+  "q": "что написано в скиле fusion360-scripting про fusion360-scripting",
+  "needle": "solidbodies"
+ },
+ {
+  "q": "что в скиле hermes-agent сказано про hermes-agent",
+  "needle": "memory-провайдеры"
+ },
+ {
+  "q": "что написано в скиле windows-host-config про windows-host-config",
+  "needle": "обрывы"
+ },
+ {
+  "q": "что написано в скиле microsoft-office про args.outdir",
+  "needle": "args.pptx"
+ },
+ {
+  "q": "что написано в скиле windows-host-config про Explorer",
+  "needle": "политиками"
+ },
+ {
+  "q": "что в скиле manim-video сказано про ThreeDScene",
+  "needle": "threedexample"
+ },
+ {
+  "q": "что в скиле fusion360-scripting сказано про fusion360-scripting",
+  "needle": "stitchfeatures"
+ },
+ {
+  "q": "что написано в скиле microsoft-office про changes.append",
+  "needle": "args.hyperlink"
+ },
+ {
+  "q": "что в скиле srv-ai-context сказано про WASM-прогон",
+  "needle": "единицей"
+ },
+ {
+  "q": "напомни, что писали про soma и Картинки",
+  "needle": "фидбека"
+ },
+ {
+  "q": "что важно знать про pooling и Continue",
+  "needle": "continuation"
+ },
+ {
+  "q": "как обстоит дело с GeneratedDataCollection и GeneratedData",
+  "needle": "generalpreferences"
+ },
+ {
+  "q": "что важно знать про Dimension и raw_parameters",
+  "needle": "normalize_parameters"
+ },
+ {
+  "q": "что важно знать про Introduce и Demonstrates",
+  "needle": "features.loftfeatures"
+ },
+ {
+  "q": "напомни, что писали про Boolean-флаг и decimal",
+  "needle": "обратима"
+ },
+ {
+  "q": "что важно знать про broadcast и Wake",
+  "needle": "стендбае"
+ },
+ {
+  "q": "что написано в скиле youtube-content про Results",
+  "needle": "statement"
+ },
+ {
+  "q": "напомни, что писали про Superhuman и Supabase",
+  "needle": "dashboards"
+ },
+ {
+  "q": "что было решено по committing и Verdict",
+  "needle": "hexagonal"
+ },
+ {
+  "q": "что известно про docx_validate.py и Health-check",
+  "needle": "f.docx"
+ },
+ {
+  "q": "что написано в скиле srv-ai-context про pre_vec",
+  "needle": "пачке"
+ },
+ {
+  "q": "какие детали важны про Посмотри и android-adb-debugging",
+  "needle": "выключения"
+ },
+ {
+  "q": "что написано в скиле solidcraft-agent-tools про Connector",
+  "needle": "prof_x110_x150_y180_z380"
+ },
+ {
+  "q": "что важно знать про Curve2D и CurvatureMapAnalysis",
+  "needle": "curvaturemapanalyses"
+ },
+ {
+  "q": "что написано в скиле code-review-project про Границы",
+  "needle": "immutable"
+ },
+ {
+  "q": "что важно знать про рассуждением и положении",
+  "needle": "наложения"
+ },
+ {
+  "q": "что в скиле headless-browser-cdp сказано про dump-dom",
+  "needle": "честности"
+ },
+ {
+  "q": "что было решено по catch-all и block",
+  "needle": "сматчилось"
+ },
+ {
+  "q": "какие детали важны про Side-Ear и Reinforcement",
+  "needle": "enclosure-like"
+ },
+ {
+  "q": "что написано в скиле fdm-first-layer-calibration про FIRMWARE_RESTART",
+  "needle": "тензодатчика"
+ },
+ {
+  "q": "как обстоит дело с Creates и Samples",
+  "needle": "features.revolvefeatures"
+ },
+ {
+  "q": "что известно про p5js и idx+2",
+  "needle": "stipple"
+ },
+ {
+  "q": "напомни, что писали про Boolean и fusion360-scripting",
+  "needle": "temporary"
+ },
+ {
+  "q": "что написано в скиле srv-ai-context про facts_fts",
+  "needle": "синхронен"
+ },
+ {
+  "q": "напомни, что писали про Причина и Категорически",
+  "needle": "рекомендацию"
+ },
+ {
+  "q": "как обстоит дело с подтверждением и удалённо",
+  "needle": "просьба"
+ },
+ {
+  "q": "напомни, что писали про timelapse_frames и timelapse_dir",
+  "needle": "mjpeg-поток"
+ },
+ {
+  "q": "что в скиле fusion360-scripting сказано про TorusFeatures",
+  "needle": "toolqueryresult"
+ },
+ {
+  "q": "как обстоит дело с NC_PASS и NC_USER",
+  "needle": "промпта"
+ },
+ {
+  "q": "как обстоит дело с script.json и Headless",
+  "needle": "design.sc"
+ },
+ {
+  "q": "какие детали важны про Autodesk и adsk.core.App",
+  "needle": "implementing"
+ },
+ {
+  "q": "как обстоит дело с toast.error и localStorage",
+  "needle": "runtimeconfig.public"
+ },
+ {
+  "q": "что в скиле maps сказано про Transport",
+  "needle": "camp_site"
+ },
+ {
+  "q": "что важно знать про Template и Green-black",
+  "needle": "airbnb.md"
+ },
+ {
+  "q": "что написано в скиле hermes-agent про pointless",
+  "needle": "intelligently"
+ },
+ {
+  "q": "какие детали важны про dhcp-server и DHCP-опциями",
+  "needle": "renew"
+ },
+ {
+  "q": "что известно про SHAPE и CadQuery",
+  "needle": "soma-скрипт"
+ },
+ {
+  "q": "что написано в скиле windows-host-config про USB-устройство",
+  "needle": "отказано"
+ },
+ {
+  "q": "напомни, что писали про fusion360-scripting и guid",
+  "needle": "validateinputsevent"
+ },
+ {
+  "q": "что в скиле hermes-agent сказано про data.object.amount",
+  "needle": "payment"
+ },
+ {
+  "q": "что написано в скиле srv-ai-ctxagent про sessions_index.cmd",
+  "needle": "rerank_min"
+ },
+ {
+  "q": "что важно знать про endpoint и Termination",
+  "needle": "сетевом"
+ },
+ {
+  "q": "что написано в скиле fusion360-scripting про DraftFeature",
+  "needle": "draftanalysis"
+ },
+ {
+  "q": "что известно про component_spec.get и Exception",
+  "needle": "existing_bodies"
+ },
+ {
+  "q": "что в скиле p5js сказано про p5.Vector.sub",
+  "needle": "other.pos"
+ },
+ {
+  "q": "напомни, что писали про tools.co и tool.isValid",
+  "needle": "rotate_body"
+ },
+ {
+  "q": "что в скиле google-workspace сказано про docs_append",
+  "needle": "docs_sub.add_parser"
+ },
+ {
+  "q": "какие детали важны про WebFetch и Pattern",
+  "needle": "disallowedtools"
+ },
+ {
+  "q": "что важно знать про ValidationException и Controller_X",
+  "needle": "notificationservice"
+ },
+ {
+  "q": "что в скиле fusion360-scripting сказано про Component",
+  "needle": "brepoverview_allmodel"
+ },
+ {
+  "q": "что в скиле fusion360-scripting сказано про Pattern",
+  "needle": "combines.createinput"
+ },
+ {
+  "q": "что написано в скиле vps-server-access про web_extract",
+  "needle": "announced"
+ },
+ {
+  "q": "что в скиле ascii-video сказано про 40px",
+  "needle": "retro"
+ },
+ {
+  "q": "что было решено по Headless-движок и Apache-2.0",
+  "needle": "obscura.sh"
+ },
+ {
+  "q": "напомни, что писали про 2-space и Execute",
+  "needle": "prefixes"
+ },
+ {
+  "q": "что написано в скиле ascii-video про uint8",
+  "needle": "lerp_oklab"
+ },
+ {
+  "q": "что в скиле manim-video сказано про squish_rate_func",
+  "needle": "rush_into"
+ },
+ {
+  "q": "как обстоит дело с OWNER_REPO и get-url",
+  "needle": "remote_url"
+ },
+ {
+  "q": "какие детали важны про Menlo и FF6B6B",
+  "needle": "markuptext"
+ },
+ {
+  "q": "как обстоит дело с Partial и Particles",
+  "needle": "divergence-free"
+ },
+ {
+  "q": "напомни, что писали про FlatPatternComponent и fusion360-scripting",
+  "needle": "flathemfeaturedefinition"
+ },
+ {
+  "q": "напомни, что писали про importable и reports",
+  "needle": "pillow"
+ },
+ {
+  "q": "что важно знать про approval и sending",
+  "needle": "messages.app"
+ },
+ {
+  "q": "как обстоит дело с physically и same-sheet",
+  "needle": "restructure_book"
+ },
+ {
+  "q": "напомни, что писали про timestamps и Message",
+  "needle": "codex-runtime"
+ },
+ {
+  "q": "что написано в скиле manim-video про Oscillation",
+  "needle": "0.017s"
+ },
+ {
+  "q": "что важно знать про ap.add_argument и argparse.ArgumentParser",
+  "needle": "реверса"
+ },
+ {
+  "q": "напомни, что писали про parameter.get и data.get",
+  "needle": "parameter_values"
+ },
+ {
+  "q": "что написано в скиле fdm-print-monitoring про standby",
+  "needle": "z220"
+ },
+ {
+  "q": "что написано в скиле fdm-material-profile-manager про wipe_distance",
+  "needle": "обдува"
+ },
+ {
+  "q": "что в скиле llm-council сказано про reviews.sort",
+  "needle": "paths.extend"
+ },
+ {
+  "q": "что было решено по max-time и ok+1",
+  "needle": "104.16.132.229"
+ },
+ {
+  "q": "что написано в скиле cad-modeling-fusion про is_core_length_key",
+  "needle": "component_index"
+ },
+ {
+  "q": "что в скиле ascii-video сказано про life_drain",
+  "needle": "update_flow_particles"
+ },
+ {
+  "q": "что написано в скиле youtube-content про 11-character",
+  "needle": "url_or_id"
+ },
+ {
+  "q": "что в скиле local-browser-tool сказано про local-browser-tool",
+  "needle": "three.js-просмотрщике"
+ },
+ {
+  "q": "что написано в скиле fusion360-expert про fusion360-expert",
+  "needle": "cloud-synced"
+ },
+ {
+  "q": "что написано в скиле ascii-video про ease_in_out_quad",
+  "needle": "ease_linear"
+ },
+ {
+  "q": "как обстоит дело с fusion360-scripting и guid",
+  "needle": "arrangefeature"
+ },
+ {
+  "q": "что в скиле ascii-video сказано про radiating",
+  "needle": "sh_rgb_split_radial"
+ },
+ {
+  "q": "что написано в скиле xray-transit-tunnel про sniffing.destOverride",
+  "needle": "ничему"
+ },
+ {
+  "q": "напомни, что писали про setViewport и controls.target",
+  "needle": "взгляда"
+ },
+ {
+  "q": "что было решено по accepts и Create",
+  "needle": "define_user_parameters"
+ },
+ {
+  "q": "как обстоит дело с Vector3D и fusion360-scripting",
+  "needle": "vector2d"
+ },
+ {
+  "q": "что известно про CARGO_TARGET_DIR и Downloads",
+  "needle": "per-platform"
+ },
+ {
+  "q": "какие детали важны про ModelSpec.from_dict и Iterable",
+  "needle": "process_example"
+ },
+ {
+  "q": "напомни, что писали про Explain и Returns",
+  "needle": "stream-json"
+ },
+ {
+  "q": "что важно знать про Sinusoidal и effective",
+  "needle": "distortion"
+ },
+ {
+  "q": "что было решено по Important и Operator",
+  "needle": "is:starred"
+ },
+ {
+  "q": "напомни, что писали про ALLOWED_UNITS и SCHEMA_VERSION",
+  "needle": "normalization"
+ },
+ {
+  "q": "что важно знать про Programs и fusion360-scripting",
+  "needle": "satexportoptions"
+ },
+ {
+  "q": "что написано в скиле microsoft-office про italicbit",
+  "needle": "testcreateandread"
+ },
+ {
+  "q": "какие детали важны про WebDAV и http_code",
+  "needle": "донёс"
+ },
+ {
+  "q": "как обстоит дело с feature.bodies.item и extrude_profile",
+  "needle": "create_box_body"
+ },
+ {
+  "q": "как обстоит дело с Сталевар и context",
+  "needle": "сильнейшую"
+ },
+ {
+  "q": "что важно знать про text_rgb и gree",
+  "needle": "quote_styles"
+ },
+ {
+  "q": "что написано в скиле cad-modeling-fusion про IssueSeverity.WARNING",
+  "needle": "check_dimension_object"
+ },
+ {
+  "q": "что написано в скиле google-workspace про p.add_ar",
+  "needle": "drv_sub.add_parser"
+ },
+ {
+  "q": "что в скиле claude-code сказано про PostToolUse",
+  "needle": "matcher"
+ },
+ {
+  "q": "что важно знать про presentations и narratives",
+  "needle": "attention-grabbing"
+ },
+ {
+  "q": "что написано в скиле fdm-design-engineer про полупрозрачном",
+  "needle": "стресс-побеления"
+ },
+ {
+  "q": "что в скиле humanizer сказано про Problem",
+  "needle": "figurative"
+ },
+ {
+  "q": "напомни, что писали про PRIMARY и param_la",
+  "needle": "valuetracker"
+ },
+ {
+  "q": "что написано в скиле hermes-agent про completion_menu_bg",
+  "needle": "diff_added"
+ },
+ {
+  "q": "что написано в скиле srv-ai-context про Nextcloud",
+  "needle": "mariadb"
+ },
+ {
+  "q": "что важно знать про output_schema и Response",
+  "needle": "стройность"
+ },
+ {
+  "q": "что в скиле ascii-video сказано про u264a",
+  "needle": "u2648"
+ },
+ {
+  "q": "как обстоит дело с remove-labels и Calendar",
+  "needle": "gmail_sub.add_parser"
+ },
+ {
+  "q": "как обстоит дело с Surprising и 0:30-1:30",
+  "needle": "0:00-0:30"
+ },
+ {
+  "q": "что написано в скиле laravel-ms про Resource",
+  "needle": "exchange-ms"
+ },
+ {
+  "q": "что написано в скиле fusion360-scripting про wrappers",
+  "needle": "typically"
+ },
+ {
+  "q": "что в скиле solidcraft-mechanisms сказано про joint.rack_pinion",
+  "needle": "racks"
+ },
+ {
+  "q": "что в скиле solidcraft-layers сказано про solidcore-record",
+  "needle": "solidcore-ops"
+ },
+ {
+  "q": "что написано в скиле solidcraft-checking про parameters.add",
+  "needle": "unitless"
+ },
+ {
+  "q": "что в скиле reimpact-support-print сказано про Problem",
+  "needle": "ребёнок"
+ },
+ {
+  "q": "что известно про CanvasTexture и FRONT",
+  "needle": "мире"
+ },
+ {
+  "q": "что в скиле fusion360-scripting сказано про ManufacturingModel",
+  "needle": "machinetoolstationinput"
+ },
+ {
+  "q": "что важно знать про fusion360-scripting и Preview",
+  "needle": "customgraphicsviewscale"
+ },
+ {
+  "q": "как обстоит дело с Sheet1 и A1:B2",
+  "needle": "gapi"
+ },
+ {
+  "q": "что написано в скиле cad-modeling-fusion про TO_MM",
+  "needle": "length_keywords"
+ },
+ {
+  "q": "что важно знать про Laplacian и 1:-1",
+  "needle": "steps_per_frame"
+ },
+ {
+  "q": "напомни, что писали про README.md и Version",
+  "needle": "websockets"
+ },
+ {
+  "q": "что было решено по desired.setMag и p5js",
+  "needle": "flee"
+ },
+ {
+  "q": "какие детали важны про stl-reverse-modeling и разрешено",
+  "needle": "брала"
+ }
+]

@@ -64,7 +64,8 @@ def rank_of(body: dict, needle: str) -> int:
     return 0
 
 
-def run(base: str, token: str, gold: list[dict], extra: dict, warm: bool = True) -> dict:
+def run(base: str, token: str, gold: list[dict], extra: dict, warm: bool = True,
+        budget: int = 400, limit: int = 5) -> dict:
     if warm:  # первый вызов всегда медленный: прогрев модели эмбеддингов
         try:
             recall(base, token, "прогрев", {"limit": 1, "budget": 100})
@@ -72,7 +73,7 @@ def run(base: str, token: str, gold: list[dict], extra: dict, warm: bool = True)
             return {"error": str(exc)}
     rows, lat = [], []
     for case in gold:
-        body, ms = recall(base, token, case["q"], {"limit": 5, "budget": 400, **extra})
+        body, ms = recall(base, token, case["q"], {"limit": limit, "budget": budget, **extra})
         lat.append(ms)
         rows.append({"q": case["q"], "needle": case["needle"], "ms": round(ms),
                      "rank": rank_of(body, case["needle"]),
@@ -90,6 +91,17 @@ def _p90(xs: list[float]) -> float:
     return xs[min(len(xs) - 1, int(0.9 * len(xs)))]
 
 
+def health_facts(base: str, token: str):
+    """Сколько записей в базе, с которой мерили. None — /health не ответил."""
+    try:
+        req = urllib.request.Request(base + "/health", headers={"X-Context-Token": token})
+        body = json.loads(urllib.request.urlopen(req, timeout=15).read())
+        return {"facts": body.get("facts"), "vec_rows": body.get("vec_rows"),
+                "entities": body.get("entities"), "db": body.get("db")}
+    except Exception as exc:      # noqa: BLE001 — диагностика, а не логика
+        return {"error": str(exc)[:120]}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default=os.environ.get("CONTEXTD_URL", "http://127.0.0.1:8090"))
@@ -100,6 +112,11 @@ def main() -> int:
     ap.add_argument("--noise", action="append", default=[],
                     help="посторонний запрос: должно быть пусто/низкий скор (можно несколько)")
     ap.add_argument("--json", metavar="PATH", help="сохранить сырые результаты")
+    ap.add_argument("--budget", type=int, default=400,
+                    help="бюджет ответа: 400 — регресс-контроль, 800 — целевой")
+    ap.add_argument("--limit", type=int, default=5, help="сколько записей просить")
+    ap.add_argument("--weights", default="", metavar="k=v,...",
+                    help="переопределить веса каналов: fts_w=1,vec_w=0,ent_w=0,temporal_w=0")
     args = ap.parse_args()
 
     token = args.token or token_from_env_file(args.env_file)
@@ -114,11 +131,22 @@ def main() -> int:
         print("пустой gold-набор", file=sys.stderr)
         return 2
 
-    out = {"url": base, "n": len(gold), "runs": {}}
-    configs = CONFIGS if args.compare else [("default", {})]
+    # Снимок базы обязателен: за два часа работы прод вырос на 4 290 записей, и
+    # тот же gold-набор просел на 39 попаданий. Число hits без "facts" — не
+    # замер, а шум: сравнивать прогоны можно только на одинаковом снимке.
+    out = {"url": base, "n": len(gold), "facts": health_facts(base, token), "runs": {}}
+    forced = {}
+    for chunk in filter(None, args.weights.split(",")):
+        k, _, v = chunk.partition("=")
+        v = v.strip()
+        try:
+            forced[k.strip()] = float(v)
+        except ValueError:
+            forced[k.strip()] = v   # не только веса: layers=true, include_expired=true
+    configs = CONFIGS if args.compare else [("default", forced)]
     print(f"{'config':<10} {'hits':>6} {'MRR':>6} {'med,ms':>7} {'p90,ms':>7}")
     for name, extra in configs:
-        res = run(base, token, gold, extra)
+        res = run(base, token, gold, extra, budget=args.budget, limit=args.limit)
         if "error" in res:
             print(f"{name:<10} ошибка: {res['error']}")
             continue
@@ -134,7 +162,7 @@ def main() -> int:
                       f"{r['q'][:34]:<34} → {r['needle']}")
 
     for q in args.noise:
-        body, ms = recall(base, token, q, {"limit": 5, "budget": 400})
+        body, ms = recall(base, token, q, {"limit": args.limit, "budget": args.budget})
         items = body.get("items") or []
         top = items[0]["score"] if items else None
         out.setdefault("noise", []).append({"q": q, "items": len(items), "top_score": top, "ms": round(ms)})
