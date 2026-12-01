@@ -28,6 +28,7 @@ def _wipe() -> None:
     try:
         con.execute("DELETE FROM facts")
         con.execute("DELETE FROM fact_keys")
+        con.execute("DELETE FROM fact_entity")
         con.execute("DELETE FROM fact_hash")
         con.execute("DELETE FROM ingest_queue")
         try:

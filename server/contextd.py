@@ -15,6 +15,7 @@ import re
 import sqlite3
 import struct
 import threading
+import unicodedata
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -71,7 +72,8 @@ CREATE TABLE IF NOT EXISTS facts(
   expires_at TEXT,
   review_after TEXT,
   duplicate_count INTEGER NOT NULL DEFAULT 0,
-  revision_count INTEGER NOT NULL DEFAULT 0
+  revision_count INTEGER NOT NULL DEFAULT 0,
+  ent_at TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_facts ON facts(topic, kind, text);
 CREATE INDEX IF NOT EXISTS ix_facts_topic ON facts(topic);
@@ -81,6 +83,18 @@ CREATE TABLE IF NOT EXISTS fact_keys(
   kind TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS ix_fact_keys ON fact_keys(nkey);
+-- Связь факт → сущность: одна строка на (факт, ключ). Ключ нормализован
+-- (_enorm: NFKC + casefold), потому что «AD5X», «ad5x» и «ＰＦ４５０» —
+-- одна и та же модель, а unicode61 в FTS делит по дефису и точкам и
+-- «PF450» в запросе не находит «PF-450» в тексте.
+CREATE TABLE IF NOT EXISTS fact_entity(
+  fact_id INTEGER NOT NULL,
+  entity  TEXT NOT NULL,
+  etype   TEXT NOT NULL DEFAULT '',
+  weight  REAL NOT NULL DEFAULT 1.0,
+  PRIMARY KEY (fact_id, entity)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ix_fact_entity ON fact_entity(entity);
 CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
   text, topic, tags,
   content='facts', content_rowid='id',
@@ -281,6 +295,151 @@ VEC_W = float(os.environ.get("CONTEXTD_VEC_W", "1.0"))
 RECENCY_W = float(os.environ.get("CONTEXTD_RECENCY_W", "0.0"))
 RECENCY_DAYS = float(os.environ.get("CONTEXTD_RECENCY_DAYS", "14"))
 CHAT_W = float(os.environ.get("CONTEXTD_CHAT_W", "1.0"))
+ENT_W = float(os.environ.get("CONTEXTD_ENT_W", "0.8"))
+# Порог «хаба»: сущность, встречающаяся в базе чаще, чем в 1% фактов, ничего
+# не различает (sqlite, contextd, jaccard). Считается вживую от размера базы
+# только в /health; в канале — жёсткое число, чтобы SQL был одним запросом.
+ENT_MAX_DF = int(os.environ.get("CONTEXTD_ENT_MAX_DF", "92"))
+
+# --- сущности факта: регулярки, без моделей и зависимостей ----------------------
+# Порядок применения важен: длинные span'ы (ip:port, ip, пути, кавычки)
+# вырезаются маской, иначе код внутри пути (C:\Users\boot8\...) распадается
+# на лишние «модели» boot8 и users.
+RX_IPPORT = re.compile(r"(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}"
+                       r"(?:25[0-5]|2[0-4]\d|1?\d?\d):(\d{2,5})(?!\d)")
+RX_IP = re.compile(r"(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}"
+                   r"(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])")
+RX_PORT = re.compile(r"(?i)\b(?:порт\w*|port)\s*[:=№]?\s*(\d{2,5})\b")
+RX_WIN = re.compile(r"\b[A-Za-z]:(?:\\[^\s\\/:*?\"<>|]+)+")
+RX_UNIX = re.compile(r"(?<![\w/])/(?:[\w.@+-]+/)+[\w.@+-]*")
+RX_HEX = re.compile(r"\b(?:0x[0-9a-fA-F]{4,}|(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40})\b")
+RX_CODE = re.compile(r"(?<![\w.-])(?=[A-Za-z0-9_.-]{3,24}(?![\w.-]))(?=[^\s]{0,24}\d)"
+                     r"[A-Za-z][A-Za-z0-9]*(?:[-_.][A-Za-z0-9]+)*")
+RX_QUOTED = re.compile(r"[«\"“]([^«»\"”“\n]{3,60})[»\"”]")
+RX_NAME = re.compile(r"\b[А-ЯЁA-Z][а-яёa-z]{2,}(?:\s+[А-ЯЁA-Z][а-яёa-z]{2,}){0,2}\b")
+STOP_ENT = {"utf8", "utf-8", "base64", "sha256", "md5", "http", "https",
+            "json", "sqlite3", "sql", "top-12", "p2p", "x4", "x8", "x16",
+            "ipv4", "ipv6", "fe80", "localhost"}
+ENT_WEIGHT = {"code": 1.0, "ip": 1.0, "path": 1.0, "hex": 1.0,
+              "quoted": 1.0, "port": 0.5, "name": 0.0}
+
+
+def _enorm(s: str) -> str:
+    """Ключ сущности: NFKC + casefold, пробелы к одному.
+
+    lower() не годится — ß/İ разъезжаются; NFKC нужен, чтобы полноширинные
+    「ＡＤ５Ｘ」 и обычные латинские буквы дали один ключ.
+    """
+    s = unicodedata.normalize("NFKC", s).casefold()
+    return " ".join(s.split())
+
+
+def _entities(text: str) -> list[tuple[str, str]]:
+    """Сущности факта: [(etype, key)]. Без моделей, ~0.3 мс на 400 символов.
+
+    Голые числа не извлекаются никогда — это главный фильтр шума: в памяти
+    десятки тысяч «60», «24», «0.72», а портов из них единицы.
+    """
+    out: list[tuple[str, str]] = []
+    mask = list(text)
+
+    def blank(a: int, b: int) -> None:
+        for i in range(a, b):
+            mask[i] = " "
+
+    for m in RX_IPPORT.finditer(text):
+        out.append(("ip", _enorm(m.group(0).rsplit(":", 1)[0])))
+        out.append(("port", "port:" + m.group(1)))
+        blank(m.start(), m.end())
+    for rx, et in ((RX_IP, "ip"), (RX_WIN, "path"), (RX_UNIX, "path")):
+        for m in rx.finditer(text):
+            if mask[m.start()] == " " and mask[m.end() - 1] == " ":
+                continue
+            out.append((et, _enorm(m.group(0))))
+            blank(m.start(), m.end())
+    for m in RX_PORT.finditer(text):
+        out.append(("port", "port:" + m.group(1)))
+        blank(m.start(), m.end())
+    for m in RX_QUOTED.finditer(text):
+        s = m.group(1).strip()
+        # одиночное слово в кавычках — имя колонки ("with_ttl"), не сущность
+        if any(c in s for c in "'\"(){}[]=+<>|`\\") or " " not in s:
+            continue
+        if not re.match(r"^[\wА-Яа-яЁё][\wА-Яа-яЁё .:/_-]{2,59}$", s):
+            continue
+        out.append(("quoted", _enorm(s)))
+        blank(m.start(), m.end())
+    rest = "".join(mask)
+    for m in RX_HEX.finditer(rest):
+        out.append(("hex", _enorm(m.group(0))))
+    for m in RX_CODE.finditer(rest):
+        s = _enorm(m.group(0))
+        if s in STOP_ENT or not re.search(r"\d", s):
+            continue
+        # Канон кода — скелет: буквы и цифры без -_. . Это ровно то, что FTS
+        # ломает: unicode61 делит «PF-450» по дефису, и запрос «PF450» его не
+        # находит. Склеиваем только коды; пути не трогаем — /remember_bulk и
+        # /remember-bulk разные адреса.
+        out.append(("code", re.sub(r"[-_.]", "", s)))
+    for m in RX_NAME.finditer(rest):
+        if m.start() < 3:            # начало строки/предложения — не имя
+            continue
+        out.append(("name", _enorm(m.group(0))))
+    seen, res = set(), []
+    for t, k in out:
+        if (t, k) in seen:
+            continue
+        seen.add((t, k))
+        res.append((t, k))
+    return res
+
+
+def _index_entities(con: sqlite3.Connection, fact_id: int, text: str) -> int:
+    """Пересчитывает сущности факта. Вызывается при записи и из бэкфилла.
+
+    ent_at ставится всегда, даже когда сущностей ноль: у факта «петг сушится
+    при 60 градусах» их и не будет, и без отметки бэкфилл каждый запуск
+    сканировал бы его заново.
+    """
+    con.execute("DELETE FROM fact_entity WHERE fact_id=?", (fact_id,))
+    rows = [(fact_id, k, t, ENT_WEIGHT[t]) for t, k in _entities(text or "")
+            if ENT_WEIGHT[t] > 0]
+    if rows:
+        con.executemany(
+            "INSERT INTO fact_entity(fact_id,entity,etype,weight) VALUES(?,?,?,?) "
+            "ON CONFLICT(fact_id,entity) DO UPDATE SET weight=MAX(weight,excluded.weight)",
+            rows)
+    con.execute("UPDATE facts SET ent_at=? WHERE id=?", (_now(), fact_id))
+    return len(rows)
+
+
+def backfill_entities(batch: int = 500, max_batches: int = 0) -> dict:
+    """Идемпотентно индексирует факты с ent_at IS NULL.
+
+    База в WAL: читатели видят старый снимок и не ждут. Одна транзакция на
+    батч — рванья между сущностями и отметкой ent_at быть не может.
+    """
+    n = batches = 0
+    left = -1
+    con = _conn()
+    try:
+        while True:
+            rows = con.execute(
+                "SELECT id, text FROM facts WHERE ent_at IS NULL ORDER BY id LIMIT ?",
+                (batch,)).fetchall()
+            if not rows:
+                break
+            with _lock:
+                for r in rows:
+                    n += _index_entities(con, int(r["id"]), r["text"])
+                con.commit()
+            batches += 1
+            if max_batches and batches >= max_batches:
+                break
+        left = con.execute("SELECT count(*) FROM facts WHERE ent_at IS NULL").fetchone()[0]
+    finally:
+        con.close()
+    return {"indexed": n, "batches": batches, "left": left}
 
 
 def _age_days(fact: dict) -> float:
@@ -357,6 +516,19 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.commit()
         print("contextd: миграция — TTL (expires_at/review_after/counters)", flush=True)
     con.execute("CREATE INDEX IF NOT EXISTS ix_facts_expires ON facts(expires_at)")
+    # Сущности. ent_at — отметка «посчитано», а не NOT EXISTS по fact_entity:
+    # у факта может быть ноль сущностей, и тогда NOT EXISTS навсегда оставил бы
+    # его в очереди бэкфилла, заново сканируя всю базу на каждом запуске.
+    cols = {r[1] for r in con.execute("PRAGMA table_info(facts)")}
+    if "ent_at" not in cols:
+        con.execute("ALTER TABLE facts ADD COLUMN ent_at TEXT")
+        con.commit()
+        print("contextd: миграция — facts.ent_at (сущности)", flush=True)
+    con.execute("CREATE INDEX IF NOT EXISTS ix_facts_ent ON facts(id) WHERE ent_at IS NULL")
+    con.execute("CREATE TABLE IF NOT EXISTS fact_entity(fact_id INTEGER NOT NULL, "
+                "entity TEXT NOT NULL, etype TEXT NOT NULL DEFAULT '', "
+                "weight REAL NOT NULL DEFAULT 1.0, PRIMARY KEY(fact_id, entity)) WITHOUT ROWID")
+    con.execute("CREATE INDEX IF NOT EXISTS ix_fact_entity ON fact_entity(entity)")
     # Старый триггер висел на любом UPDATE: каждый инкремент hits и каждая
     # правка priority переписывали запись в FTS целиком. Теперь только по
     # тем колонкам, которые там действительно лежат.
@@ -406,6 +578,16 @@ def _migrate(con: sqlite3.Connection) -> None:
     if orphan:
         con.execute("DELETE FROM fact_keys WHERE fact_id NOT IN (SELECT id FROM facts)")
         print(f"contextd: миграция — убрано {orphan} ключей от удалённых фактов", flush=True)
+    try:
+        orphan_ent = con.execute(
+            "SELECT count(*) FROM fact_entity WHERE fact_id NOT IN (SELECT id FROM facts)"
+        ).fetchone()[0]
+        if orphan_ent:
+            con.execute("DELETE FROM fact_entity WHERE fact_id NOT IN (SELECT id FROM facts)")
+            print(f"contextd: миграция — убрано {orphan_ent} сущностей от удалённых фактов",
+                  flush=True)
+    except sqlite3.Error:
+        pass
     con.commit()
 
 
@@ -788,6 +970,7 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     )
                     con.commit()
                     fid, action, stored_text = old_id, "merged", keep
+                    _index_entities(con, old_id, keep)
                 elif (old["topic"] or "") == topic and kind in SUPERSEDE_KINDS:
                     supersede = old_id
 
@@ -814,6 +997,7 @@ async def _remember_one(item: RememberIn, strict: bool = True, sha: str = "",
                     "INSERT OR REPLACE INTO fact_keys(fact_id,nkey,kind) VALUES(?,?,?)",
                     (fid, nk, kind),
                 )
+                _index_entities(con, fid, text)
                 con.commit()
                 if supersede is not None:
                     prev = con.execute(
@@ -912,6 +1096,14 @@ async def health():
         with_ttl = con.execute(
             "SELECT COUNT(*) c FROM facts WHERE expires_at IS NOT NULL AND expires_at<>''"
         ).fetchone()["c"]
+        # Сущности: сколько строк и сколько фактов ещё не индексировано.
+        # entities_pending > 0 после деплоя — норма до первого бэкфилла.
+        try:
+            ent_rows = con.execute("SELECT COUNT(*) c FROM fact_entity").fetchone()["c"]
+            entities_pending = con.execute(
+                "SELECT COUNT(*) c FROM facts WHERE ent_at IS NULL").fetchone()["c"]
+        except sqlite3.Error:
+            ent_rows = entities_pending = None
     finally:
         con.close()
     qpoints = None
@@ -941,6 +1133,8 @@ async def health():
         "expired": expired,
         "due_review": due_review,
         "with_ttl": with_ttl,
+        "entities": ent_rows,
+        "entities_pending": entities_pending,
         "vectors": bool(EMBED_URL and (_q_ready or _vec_ready)),
         "qdrant": _q_ready,
         "qdrant_points": qpoints,
@@ -1160,6 +1354,16 @@ async def reindex(limit: int = Query(100000, ge=1, le=1000000)):
     return {"ok": True, "indexed": done, "total": len(rows), "backend": "qdrant" if _q_ready else "sqlite-vec"}
 
 
+@app.post("/entity_backfill", dependencies=[Depends(require_token)])
+def entity_backfill(batch: int = Query(500, ge=50, le=5000),
+                    max_batches: int = Query(0, ge=0, le=10000)):
+    """Индексирует сущности у фактов, где их ещё не считали (ent_at IS NULL).
+
+    Идемпотентно: повторный вызов на свежей базе вернёт indexed=0, left=0.
+    """
+    return backfill_entities(batch=batch, max_batches=max_batches)
+
+
 def _valid_now(fact, as_of: str = "", include_superseded: bool = False,
                include_expired: bool = False, now: str = "") -> bool:
     """Действует ли факт: сейчас, на дату as_of, или вообще когда-либо."""
@@ -1182,6 +1386,37 @@ def _valid_now(fact, as_of: str = "", include_superseded: bool = False,
     return (not inv) or inv > as_of
 
 
+def _ent_channel(con: sqlite3.Connection, q: str, limit: int, skip_f: str,
+                 valid_f: str, exp_f: str, vpar: tuple, epar: tuple,
+                 max_df: int = ENT_MAX_DF) -> tuple[dict[int, float], int]:
+    """Сущности запроса → {fact_id: суммарный вес}; возвращает (хиты, ключей).
+
+    Это третий канал рядом с FTS и вектором. Нужен ровно для того, что FTS
+    ломает: unicode61 делит «PF-450» по дефису, и запрос «PF450» его не находит,
+    а _stems режет основу до 4 символов и на кодах не спасает.
+    """
+    keys = [k for t, k in _entities(q) if ENT_WEIGHT.get(t, 0) > 0][:8]
+    if not keys:
+        return {}, 0
+    ph = ",".join("?" * len(keys))
+    # Хаб-фильтр: сущность, встречающаяся в >1% базы, не различает факты.
+    df = dict(con.execute(
+        f"SELECT entity, COUNT(*) FROM fact_entity WHERE entity IN ({ph}) GROUP BY entity",
+        keys).fetchall())
+    keys = [k for k in keys if df.get(k, 0) <= max_df]
+    if not keys:
+        return {}, 0
+    ph = ",".join("?" * len(keys))
+    cur = con.execute(
+        "SELECT fe.fact_id, SUM(fe.weight) AS w FROM fact_entity fe "
+        "JOIN facts f ON f.id=fe.fact_id "
+        f"WHERE fe.entity IN ({ph}) AND fe.weight > 0" + skip_f + valid_f + exp_f +
+        " GROUP BY fe.fact_id ORDER BY w DESC, f.updated_at DESC LIMIT ?",
+        (*keys, *vpar, *epar, limit * 3),
+    )
+    return {int(r["fact_id"]): float(r["w"]) for r in cur}, len(keys)
+
+
 async def _recall_run(
     q: str = "",
     limit: int = 8,
@@ -1191,6 +1426,7 @@ async def _recall_run(
     dedup: bool = True,
     fts_w: float = FTS_W,
     vec_w: float = VEC_W,
+    ent_w: float = ENT_W,
     recency_w: float = RECENCY_W,
     recency_days: float = RECENCY_DAYS,
     rerank: bool = False,
@@ -1255,6 +1491,7 @@ async def _recall_run(
         exp_b = " AND (expires_at IS NULL OR expires_at='' OR expires_at > ?)"
         epar_f = epar_b = (now,)
     fts_hits = vec_hits = 0
+    ent_map: dict[int, float] = {}
     con = _conn()
     try:
         match = _fts_match(q)
@@ -1308,6 +1545,24 @@ async def _recall_run(
                             merged[fid] = [dict(fr), vec_w / (60 + rank)]
                     finally:
                         con.close()
+
+    # Третий канал: сущности запроса (коды моделей, адреса, пути, порты).
+    # Вливается тем же RRF, поэтому порядок не переворачивает — только
+    # добавляет факт, который лексика и вектор не нашли («PF450» ↔ «PF-450»).
+    if q.strip() and ent_w > 0:
+        con = _conn()
+        try:
+            ent_map, _ent_keys = _ent_channel(con, q, limit, skip_f, valid_f, exp_f,
+                                              vpar_f, epar_f)
+            for rank, (fid, _w) in enumerate(ent_map.items()):
+                if fid in merged:
+                    merged[fid][1] += ent_w / (60 + rank)
+                else:
+                    fr = con.execute("SELECT * FROM facts WHERE id=?", (fid,)).fetchone()
+                    if fr:
+                        merged[fid] = [dict(fr), ent_w / (60 + rank)]
+        finally:
+            con.close()
 
     def _score(pair):
         return _final_score(pair, recency_w=recency_w, days=recency_days,
@@ -1375,6 +1630,10 @@ async def _recall_run(
                 "duplicate_count": fact.get("duplicate_count") or 0,
                 "revision_count": fact.get("revision_count") or 0,
                 "superseded_by": fact.get("superseded_by"),
+                # ent=1 — факт пришёл (или подтвердился) каналом сущностей:
+                # точное совпадение идентификатора. Хуку это нужно, чтобы
+                # пропустить такой хит мимо порога min_score.
+                "ent": 1 if fact["id"] in ent_map else 0,
             }
         )
         lines.append("- " + line)
@@ -1417,10 +1676,10 @@ async def _recall_run(
         "as_of": as_of or "",
         # Честный промах: пустой запрос — это «дай свежее», непустой без
         # попаданий ни в одном канале — «не найдено», а не «вот что попало».
-        "matched": (not q.strip()) or bool(fts_hits or vec_hits),
+        "matched": (not q.strip()) or bool(fts_hits or vec_hits or ent_map),
         "reason": ("empty_query" if not q.strip()
-                   else ("ok" if (fts_hits or vec_hits) else "no_channel_hit")),
-        "channels": {"fts": fts_hits, "vector": vec_hits},
+                   else ("ok" if (fts_hits or vec_hits or ent_map) else "no_channel_hit")),
+        "channels": {"fts": fts_hits, "vector": vec_hits, "entity": len(ent_map)},
     }
 
 
@@ -1434,6 +1693,7 @@ async def recall(
     dedup: bool = Query(True),
     fts_w: float = Query(0.3, ge=0.0, le=5.0),
     vec_w: float = Query(1.0, ge=0.0, le=5.0),
+    ent_w: float = Query(0.8, ge=0.0, le=5.0),
     recency_w: float = Query(0.0, ge=0.0, le=2.0),
     recency_days: float = Query(14.0, ge=1.0, le=365.0),
     rerank: bool = Query(False),
@@ -1446,6 +1706,7 @@ async def recall(
 ):
     return await _recall_run(q=q, limit=limit, budget=budget, max_chars=max_chars,
                              per_topic=per_topic, dedup=dedup, fts_w=fts_w, vec_w=vec_w,
+                             ent_w=ent_w,
                              recency_w=recency_w, recency_days=recency_days,
                              rerank=rerank, rerank_n=rerank_n, chat_w=chat_w,
                              traces=traces, as_of=as_of,
@@ -1516,7 +1777,11 @@ async def recall_hook(body: HookIn):
     scored = []
     for it in res["items"]:
         overlap = len(q_stems & _stems(it["text"] + " " + it["topic"]))
-        if overlap == 0 or it["score"] < body.min_score:
+        # Сущностный хит — точное совпадение идентификатора (PF450 ↔ PF-450),
+        # ему не нужны ни пересечение основ, ни порог score: слова «блок
+        # питания» в запросе могут быть, а в тексте стоять в другом падеже.
+        ent_hit = int(it.get("ent") or 0)
+        if (overlap == 0 and not ent_hit) or (not ent_hit and it["score"] < body.min_score):
             continue
         scored.append((it["score"] + body.stem_boost * overlap, overlap, it))
     scored.sort(key=lambda x: -x[0])
@@ -1619,6 +1884,10 @@ async def forget(id: int | None = None, topic: str | None = None):
                     con.execute("DELETE FROM fact_keys WHERE fact_id=?", (fid,))
                 except Exception:
                     pass
+                try:
+                    con.execute("DELETE FROM fact_entity WHERE fact_id=?", (fid,))
+                except Exception:
+                    pass
             con.commit()
     finally:
         con.close()
@@ -1676,6 +1945,10 @@ def dedupe(apply: bool = Query(False), garbage: bool = Query(True),
                 ph = ",".join("?" * len(part))
                 con.execute(f"DELETE FROM facts WHERE id IN ({ph})", part)
                 con.execute(f"DELETE FROM fact_keys WHERE fact_id IN ({ph})", part)
+                try:
+                    con.execute(f"DELETE FROM fact_entity WHERE fact_id IN ({ph})", part)
+                except Exception:
+                    pass
                 try:
                     con.execute(f"DELETE FROM fact_vec WHERE fact_id IN ({ph})", part)
                 except Exception:
