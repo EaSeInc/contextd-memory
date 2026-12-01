@@ -338,6 +338,10 @@ LAYER_CHARS = {"L0": 250, "L1": 220, "L2": 180, "L3": 120}
 # Три ограничения одной темы — это разные правила, а не дубли; decision в одной
 # теме бывает до 27, поэтому 3, а не больше.
 LAYER_PER_TOPIC = {"L0": 3}
+# Сколько записей слой отдаёт максимум. Токены — про размер, штуки — про то,
+# что «правила» это три строки, а не двадцать коротких: двадцать правил в
+# ответе читаются как стена, и ни одно не запоминается.
+LAYER_MAX_N = {"L0": 3, "L1": 4, "L2": 2, "L3": 1}
 LAYER_FRESH_DAYS = 14.0
 # Слои — режим «дай контекст», а не «найди это». Квоты по слоям гарантируют,
 # что в фиксированном бюджете будут и правила, и рабочая память, и архив, —
@@ -349,6 +353,16 @@ LAYER_FRESH_DAYS = 14.0
 LAYER_MODE_DEFAULT = os.environ.get("CONTEXTD_LAYERS", "0") == "1"
 
 
+def _layer_shares(budget: int) -> dict[str, int]:
+    """Номинальные доли слоёв до слияний — поле `base` в ответе.
+
+    `cap` показывает, сколько слой получил с перетоком, `base` — сколько ему
+    положено по таблице. Без этого нельзя отличить «L1 раздулся за счёт пустого
+    L3» от «L1 такой по бюджету».
+    """
+    return {L: max(LAYER_MIN[L], int(round(budget * LAYER_SHARE[L]))) for L in LAYER_ORDER}
+
+
 def _layer_caps(budget: int, has_l3: bool = True) -> dict[str, int]:
     """Бюджет по слоям с перетоком долей отключённых слоёв в L1.
 
@@ -356,8 +370,7 @@ def _layer_caps(budget: int, has_l3: bool = True) -> dict[str, int]:
     доля уходит в L1 (рабочая память важнее архива); ниже 240 остаются L0/L1,
     L2 и L3 вливаются в L1. Пустой L3 отдаёт свои 60 в L1 всегда.
     """
-    caps = {L: max(LAYER_MIN[L], int(round(budget * LAYER_SHARE[L])))
-            for L in LAYER_ORDER}
+    caps = _layer_shares(budget)
     if budget < 240:
         caps["L1"] += caps["L2"] + caps["L3"]
         caps["L2"] = caps["L3"] = 0
@@ -517,8 +530,13 @@ def backfill_entities(batch: int = 500, max_batches: int = 0) -> dict:
 
 
 def _age_days(fact: dict) -> float:
-    """Возраст записи в днях. Битые даты считаем свежими, чтобы не наказывать их дважды."""
-    ts = fact.get("created_at") or fact.get("updated_at") or ""
+    """Возраст записи в днях по `valid_from` — когда факт стал правдой.
+
+    `created_at` — когда он попал в память; это разные вещи: перенесённый из
+    старой базы факт 2020 года сегодня имеет created_at сегодняшний, и по нему
+    он попадал в L1 «свежая рабочая память». Битые даты считаем свежими.
+    """
+    ts = fact.get("valid_from") or fact.get("created_at") or fact.get("updated_at") or ""
     try:
         dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
         if dt.tzinfo is None:
@@ -1697,13 +1715,18 @@ async def _recall_run(
     # 25 % базы, и без кэпа он вытесняет правила и рабочую память просто потому,
     # что его больше. Невыбранный остаток течёт вниз: у кого нет кандидатов, тот
     # отдаёт свой кэп следующему.
+    fresh_days = float(recency_days)
+
     def _classify(fact) -> str:
         exp = fact.get("expires_at") or ""
         if include_expired and exp and exp <= now:
             return "L3"
         ra = fact.get("review_after") or ""
         vf = fact.get("valid_from") or ""
-        if ra and vf:
+        # Просроченная ревизия — тоже L3, но только когда L3 вообще доступен:
+        # без include_expired протухшее скрыто, и его квота (60 токенов) должна
+        # уйти в L1, а не сгорать на записях, которых в ответе не будет.
+        if include_expired and ra and vf:
             # Ревизия просрочена на весь свой интервал: (ra - vf) уже прошёл.
             try:
                 d_ra = datetime.fromisoformat(str(ra).replace("Z", "+00:00"))
@@ -1718,7 +1741,9 @@ async def _recall_run(
                 pass
         if bool(fact["pinned"]) or str(fact["kind"]) in ("constraint", "decision"):
             return "L0"
-        if _age_days(fact) <= LAYER_FRESH_DAYS or int(fact.get("hits") or 0) > 0:
+        # Граница L1/L2 — тот же recency_days, что и у свежести: два разных
+        # определения «свежего» в одном ответе — это баг, который никто не заметит.
+        if _age_days(fact) <= fresh_days or int(fact.get("hits") or 0) > 0:
             return "L1"
         return "L2"
 
@@ -1740,27 +1765,36 @@ async def _recall_run(
         flow.append((fact, rrf, layer))
 
     caps = _layer_caps(budget, has_l3=any(buckets["L3"]))
-    nominal = dict(caps)      # кэпы до перетока — для поля base в ответе
+    nominal = _layer_shares(budget)   # доли до слияний и перетока — для поля base
     items, lines, used = [], [], 0
     # Токены считаются на слой, а не на ответ: кэп слоя сравнивается с тем, что
     # потратил он сам, иначе L1 недополучал ровно столько, сколько съел L0
     # (замер: cap 417, а в L1 влезало 220).
     layer_tok: dict[str, int] = {L: 0 for L in LAYER_ORDER}
-    item_tok: dict[int, int] = {}
+    layer_n: dict[str, int] = {L: 0 for L in LAYER_ORDER}
     per_topic_count: dict[str, int] = {}
     dropped_topic = 0
     dropped_layer = 0
+    dropped_budget = 0
     layer_info: dict[str, dict] = {}
 
-    def _add(fact, rrf, layer: str, cap: int) -> bool:
-        nonlocal used, dropped_topic, dropped_layer
+    def _add(fact, rrf, layer: str, cap: int, ignore_topic: bool = False,
+             count_drop: bool = True) -> bool:
+        """Добавить запись, если она влезает в кэп слоя и в бюджет ответа.
+
+        `ignore_topic` — второй проход снимает лимит на тему (спека §3): выдача
+        уже собрана по правилам, и добирать нечего, кроме «ещё из той же темы».
+        `count_drop` — добор не считает отброшенных заново, иначе `dropped.layer`
+        считает одного кандидата дважды.
+        """
+        nonlocal used, dropped_topic, dropped_layer, dropped_budget
         if len(items) >= limit:
             return False
         topic = fact["topic"]
         # per_topic=3 для L0 — тоже привилегия режима context: в поиске
         # третья запись одной темы вытесняет чужую, более подходящую.
         pt = LAYER_PER_TOPIC.get(layer, per_topic) if layered else per_topic
-        if per_topic_count.get(topic, 0) >= pt:
+        if not ignore_topic and per_topic_count.get(topic, 0) >= pt:
             dropped_topic += 1
             return False
         # В поиске границу задаёт max_chars запроса: слойный кэп тут резал бы
@@ -1776,12 +1810,17 @@ async def _recall_run(
         if fact["tags"]:
             line += "  #" + " #".join(fact["tags"].split())
         cost = _tokens(line)
-        if layer_tok[layer] + cost > cap or (used + cost > budget and items):
-            dropped_layer += 1
+        if layer_tok[layer] + cost > cap or (layered and layer_n[layer] >= LAYER_MAX_N[layer]):
+            if count_drop:
+                dropped_layer += 1
+            return False
+        if used + cost > budget and items:
+            if count_drop:
+                dropped_budget += 1
             return False
         used += cost
         layer_tok[layer] += cost
-        item_tok[fact["id"]] = cost
+        layer_n[layer] += 1
         per_topic_count[topic] = per_topic_count.get(topic, 0) + 1
         items.append(
             {
@@ -1863,9 +1902,11 @@ async def _recall_run(
                 break
             if fact["id"] in have:
                 continue
-            # Добор тоже уважает кэп слоя: иначе он доливает L0 поверх квоты, и
-            # в ответе пять правил там, где разрешено три.
-            if _add(fact, rrf, layer, final_cap.get(layer, budget)):
+            # Добор уважает кэп слоя (иначе доливает L0 поверх квоты), но
+            # снимает лимит на тему: спека §3 — второй проход для «ещё из этой
+            # же темы». Отброшенных заново не считаем — кандидат уже посчитан.
+            if _add(fact, rrf, layer, final_cap.get(layer, budget),
+                    ignore_topic=True, count_drop=False):
                 have.add(fact["id"])
 
     # Статистика слоёв — после добора и в токенах: used в штуках клиент читает
@@ -1899,7 +1940,8 @@ async def _recall_run(
         "tokens_est": used,
         "budget": budget,
         "dropped": {"dup": dropped_dup, "topic": dropped_topic,
-                    "layer": dropped_layer, "cands": len(ordered)},
+                    "layer": dropped_layer, "budget": dropped_budget,
+                    "cands": len(ordered)},
         "temporal_w": temporal_w,
         "vectors": bool(EMBED_URL and (_q_ready or _vec_ready)),
         "as_of": as_of or "",

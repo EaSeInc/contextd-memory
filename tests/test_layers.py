@@ -49,7 +49,8 @@ def test_l0_takes_three_per_topic(mod, client):
             "embed": False}).json()
         ids.append(r["id"])
     # per_topic=3 для L0 — свойство режима context, поэтому включаем его явно.
-    got = client.get("/recall", params={"q": "", "limit": 10, "budget": 800, "layers": "true",
+    # limit=3 — чтобы добор (он снимает per_topic, спека §3) не долил четвёртую.
+    got = client.get("/recall", params={"q": "", "limit": 3, "budget": 800, "layers": "true",
                                         "fts_w": 1, "vec_w": 0, "ent_w": 0}).json()
     l0 = [i for i in got["items"] if i["layer"] == "L0"]
     assert len(l0) == 3, f"ожидали кэп per_topic=3, получили {len(l0)}"
@@ -158,8 +159,12 @@ def test_empty_l0_gives_its_cap_to_l1(mod, client):
     got = client.get("/recall", params={"q": "", "limit": 40, "budget": 800, "layers": "true",
                                         "fts_w": 1, "vec_w": 0, "ent_w": 0}).json()
     assert got["layers"]["L0"]["used"] == 0
-    assert got["layers"]["L1"]["cap"] == 270 + 390      # 270 (L0) + 390 (L1 + доля пустого L3)
-    assert got["layers"]["L1"]["n"] == len(LONG)       # без перетока в L1 влезает 10 из 12
+    l1 = got["layers"]["L1"]
+    assert l1["cap"] == 270 + 390      # 270 (L0) + 390 (L1 + доля пустого L3)
+    # Переток виден в cap, но не в n: штуки режет LAYER_MAX_N (4 записи на L1),
+    # а не бюджет. Двенадцать одинаковых длинных записей в ответ не лезут.
+    assert l1["n"] == mod.LAYER_MAX_N["L1"]
+    assert got["tokens_est"] <= 800
 
 
 def test_dedup_before_layers_keeps_better_copy(mod, client):
@@ -208,10 +213,12 @@ def test_layer_cap_counts_only_its_own_layer(mod, client):
                                         "fts_w": 1, "vec_w": 0, "ent_w": 0}).json()
     l0, l1 = got["layers"]["L0"], got["layers"]["L1"]
     assert l0["n"] == 3
-    assert l1["base"] == 390 and l1["cap"] >= 390
+    # base — номинальная доля по таблице (330), cap — с перетоком от пустого L3
+    assert l0["base"] == 270 and l1["base"] == 330
+    assert l1["cap"] > l1["base"]
     # Главное: кэп L1 сравнили с тратами самого L1, а не с суммой L0+L1 —
     # поэтому в L1 влезает весь его кэп (5 записей из 8), а не «остаток после правил».
-    assert l1["n"] == 5
+    assert l1["n"] == mod.LAYER_MAX_N["L1"]
     assert l0["used"] + l1["used"] == got["tokens_est"]
 
 
@@ -239,7 +246,9 @@ def test_layers_status_in_tokens_and_extras(mod, client):
     for layer, info in got["layers"].items():
         assert set(info) == {"cap", "base", "used", "n"}, (layer, info)
         total += info["used"]
-        assert info["used"] <= info["base"] or info["n"] == 0 or layer in ("L1", "L2", "L3")
+        # Жёсткий инвариант, без исключений для слоёв: кэп слоя — это его потолок.
+        assert info["used"] <= info["cap"], (layer, info)
+        assert (info["n"] == 0) == (info["used"] == 0), (layer, info)
     assert total == got["tokens_est"], f"сумма used {total} != tokens_est {got['tokens_est']}"
     assert "layer" in got["dropped"]
     assert got["temporal_w"] == mod.TEMPORAL_W
@@ -272,3 +281,115 @@ def test_base_score_differs_from_score(mod, client):
 def test_temporal_w_is_clamped(mod):
     """env не проходит валидацию FastAPI — 0.5 дал бы 50 % надбавки свежести."""
     assert 0.0 <= mod.TEMPORAL_W <= 0.08
+
+
+def test_overflow_is_exact_and_keeps_total(mod, client):
+    """Переток = неиспользованный кэп предыдущего слоя, ни токеном больше."""
+    client.post("/remember", json={"text": "правило держать сопло чистым перед каждым заданием печати",
+                                   "topic": "r", "kind": "constraint", "embed": False})
+    for i, t in enumerate(LONG[:12]):
+        client.post("/remember", json={"text": t, "topic": f"o{i}", "kind": "code",
+                                       "embed": False})
+    got = client.get("/recall", params={"q": "", "limit": 20, "budget": 800, "layers": "true",
+                                        "fts_w": 1, "vec_w": 0, "ent_w": 0}).json()
+    l0, l1, l3 = got["layers"]["L0"], got["layers"]["L1"], got["layers"]["L3"]
+    # L1 получил свою долю, долю пустого L3 и остаток L0 — по отдельности.
+    assert l3["base"] == 60 and l1["base"] == 330
+    assert l1["cap"] - (l1["base"] + l3["base"]) == l0["cap"] - l0["used"]
+    assert sum(v["used"] for v in got["layers"].values()) == got["tokens_est"]
+    assert got["tokens_est"] <= 800
+
+
+def test_topup_ignores_per_topic(mod, client):
+    """Второй проход добирает «ещё из той же темы» — иначе per_topic глушит добор."""
+    client.post("/remember", json={"text": "решение первое про порядок выдачи и вес приоритета",
+                                   "topic": "same", "kind": "decision", "embed": False})
+    client.post("/remember", json={"text": "совсем другая запись про подшипники и смазку вала",
+                                   "topic": "same", "kind": "decision", "embed": False})
+    got = client.get("/recall", params={"q": "", "limit": 10, "per_topic": 1, "budget": 800,
+                                        "layers": "true", "fts_w": 1, "vec_w": 0,
+                                        "ent_w": 0}).json()
+    assert len(got["items"]) == 2, [i["text"] for i in got["items"]]
+
+
+def test_layer_quota_drop_counted_once(mod, client):
+    """dropped.layer считает кандидата один раз и не путает бюджет с квотой."""
+    for i, t in enumerate(LONG[:12]):
+        client.post("/remember", json={"text": t, "topic": f"q{i}", "kind": "decision",
+                                       "embed": False})
+    got = client.get("/recall", params={"q": "", "limit": 20, "budget": 800, "layers": "true",
+                                        "fts_w": 1, "vec_w": 0, "ent_w": 0}).json()
+    d = got["dropped"]
+    assert d["layer"] + d["budget"] + d["topic"] + d["dup"] <= d["cands"] - len(got["items"])
+    assert d["budget"] == 0, "бюджет 800 при трёх записях не может упереться"
+
+
+def test_age_counts_from_valid_from(mod, client):
+    """Возраст — от valid_from: перенесённый старый факт не «свежая рабочая память»."""
+    client.post("/remember", json={"text": "старая запись про калибровку стола и первый слой",
+                                   "topic": "old", "kind": "fact", "embed": False})
+    con = mod._conn()
+    con.execute("UPDATE facts SET valid_from='2020-01-01T00:00:00' WHERE topic='old'")
+    con.commit()
+    con.close()
+    got = client.get("/recall", params={"q": "", "limit": 5, "budget": 800, "layers": "true",
+                                        "fts_w": 1, "vec_w": 0, "ent_w": 0}).json()
+    it = got["items"][0]
+    assert it["age_days"] > 300, it["age_days"]
+    assert it["layer"] == "L2", it["layer"]
+
+
+def test_expired_review_does_not_take_l3_without_flag(mod, client):
+    """Просроченная ревизия при include_expired=false — не L3: квота L3 идёт в L1."""
+    client.post("/remember", json={"text": "запись с давно просроченной датой пересмотра",
+                                   "topic": "rev", "kind": "fact", "embed": False})
+    con = mod._conn()
+    con.execute("UPDATE facts SET valid_from='2024-01-01T00:00:00', "
+                "review_after='2024-02-01T00:00:00' WHERE topic='rev'")
+    con.commit()
+    con.close()
+    got = client.get("/recall", params={"q": "", "limit": 5, "budget": 800, "layers": "true",
+                                        "fts_w": 1, "vec_w": 0, "ent_w": 0}).json()
+    assert got["layers"]["L3"]["n"] == 0
+    assert got["items"][0]["layer"] in ("L1", "L2")
+    # с флагом та же запись уходит в L3
+    got2 = client.get("/recall", params={"q": "", "limit": 5, "budget": 800, "layers": "true",
+                                         "include_expired": "true", "fts_w": 1, "vec_w": 0,
+                                         "ent_w": 0}).json()
+    assert got2["items"][0]["layer"] == "L3"
+
+
+def test_recency_days_moves_l1_border(mod, client):
+    """recency_days — граница L1/L2, та же, что у свежести. Две границы = баг."""
+    for i, t in enumerate(LONG[:4]):
+        client.post("/remember", json={"text": t, "topic": f"w{i}", "kind": "chat",
+                                       "embed": False})
+    con = mod._conn()
+    con.execute("UPDATE facts SET valid_from='2026-06-01T00:00:00', "
+                "created_at='2026-06-01T00:00:00'")
+    con.commit()
+    con.close()
+    narrow = client.get("/recall", params={"q": "", "limit": 4, "budget": 800, "layers": "true",
+                                           "recency_days": 1, "fts_w": 1, "vec_w": 0,
+                                           "ent_w": 0}).json()
+    assert {i["layer"] for i in narrow["items"]} == {"L2"}
+    wide = client.get("/recall", params={"q": "", "limit": 4, "budget": 800, "layers": "true",
+                                         "recency_days": 365, "fts_w": 1, "vec_w": 0,
+                                         "ent_w": 0}).json()
+    assert {i["layer"] for i in wide["items"]} == {"L1"}
+
+
+def test_layer_max_n_caps_records_not_tokens(mod, client):
+    """Короткие правила: по токенам в L0 влезло бы двадцать, по смыслу — три."""
+    texts = ["держать сопло чистым перед заданием", "проверять натяжение ремня раз в месяц",
+             "не печатать PETG без продувки детали", "калибровать стол после переноса принтера",
+             "сушка филамента 55 градусов шесть часов", "слайсер: первый слой 0.28 высота",
+             "поддержки только от стола включить", "вентилятор детали не выше сорока",
+             "температура сопла PETG двести сорок", "адгезия: клей-карандаш на стекле"]
+    for i, t in enumerate(texts):
+        client.post("/remember", json={"text": t, "topic": f"t{i}", "kind": "constraint",
+                                       "embed": False})
+    got = client.get("/recall", params={"q": "", "limit": 40, "budget": 800, "layers": "true",
+                                        "fts_w": 1, "vec_w": 0, "ent_w": 0}).json()
+    assert got["layers"]["L0"]["n"] == mod.LAYER_MAX_N["L0"]
+    assert got["layers"]["L0"]["used"] < got["layers"]["L0"]["cap"]
